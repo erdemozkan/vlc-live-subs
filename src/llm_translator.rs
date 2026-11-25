@@ -1,78 +1,37 @@
-use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use candle_core::quantized::gguf_file;
-use candle_core::{Device, Tensor};
-use candle_transformers::models::{quantized_gemma3, quantized_qwen2, quantized_qwen3};
 use tokenizers::Tokenizer;
 use tokio::sync::OnceCell;
 
 use crate::languages::{display_name, find_language};
 use crate::models::{LlmModelFiles, ensure_llm_model_ready};
 use crate::translator::{BoxFuture, SubtitleTranslator};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PromptStyle {
-    Gemma3,
-    Qwen2,
-    Qwen3,
-}
-
-enum LlmEngine {
-    Gemma3(quantized_gemma3::ModelWeights),
-    Qwen2(quantized_qwen2::ModelWeights),
-    Qwen3(quantized_qwen3::ModelWeights),
-}
-
-impl LlmEngine {
-    fn forward(&mut self, input: &Tensor, offset: usize) -> candle_core::Result<Tensor> {
-        match self {
-            LlmEngine::Gemma3(m) => m.forward(input, offset),
-            LlmEngine::Qwen2(m) => m.forward(input, offset),
-            LlmEngine::Qwen3(m) => m.forward(input, offset),
-        }
-    }
-
-    fn clear_kv_cache(&mut self) {
-        match self {
-            // `quantized_gemma3::ModelWeights` resets its KV cache automatically at `offset == 0`.
-            LlmEngine::Gemma3(_) => {}
-            LlmEngine::Qwen2(m) => m.clear_kv_cache(),
-            LlmEngine::Qwen3(m) => m.clear_kv_cache(),
-        }
-    }
-
-    fn prompt_style(&self) -> PromptStyle {
-        match self {
-            LlmEngine::Gemma3(_) => PromptStyle::Gemma3,
-            LlmEngine::Qwen2(_) => PromptStyle::Qwen2,
-            LlmEngine::Qwen3(_) => PromptStyle::Qwen3,
-        }
-    }
-}
+use crate::wgpu_llm::{PromptStyle, WgpuLlmEngine};
 
 struct LoadedLlm {
-    engine: LlmEngine,
-    device: Device,
+    engine: WgpuLlmEngine,
     tokenizer: Tokenizer,
     stop_tokens: Vec<u32>,
     label: String,
 }
 
-/// In-process, context-aware local LLM subtitle translator powered by `candle` (Metal GPU on
-/// Apple Silicon, optional CUDA, or CPU SIMD fallback) — zero external runtime required.
-pub struct CandleLlmTranslator {
+/// In-process, context-aware local LLM subtitle translator powered by our PWL-derived
+/// pure-Rust `wgpu` engine (Metal on macOS, Vulkan/DX12 on Linux/Windows).
+///
+/// Key optimizations ported from PWL:
+/// - CPU-side quantized `token_embd` row lookup (zero F32 embedding bloat on GPU).
+/// - Pre-allocated F16 KV cache + P23 system-prompt prefix reuse + P23 `LAST_ONLY` prefill.
+/// - Exact GGUF-header memory fit check + 16 MiB paced sliced uploads (`P10`).
+/// - Pre-allocated scratch buffers + uniform ring + 4-byte GPU argmax readback.
+pub struct WgpuLlmTranslator {
     inner: Arc<Mutex<LoadedLlm>>,
     label: String,
 }
 
-impl CandleLlmTranslator {
-    pub fn load(files: &LlmModelFiles) -> Result<Self> {
-        let t0 = Instant::now();
-        let device = select_best_device();
-
+impl WgpuLlmTranslator {
+    pub fn load(files: &LlmModelFiles, allow_high_memory: bool) -> Result<Self> {
         let tokenizer = Tokenizer::from_file(&files.tokenizer_path).map_err(|e| {
             anyhow::anyhow!(
                 "failed to load LLM tokenizer from {}: {e}",
@@ -80,46 +39,21 @@ impl CandleLlmTranslator {
             )
         })?;
 
-        let mut file = File::open(&files.gguf_path).with_context(|| {
-            format!("failed to open GGUF model {}", files.gguf_path.display())
-        })?;
-        let content = gguf_file::Content::read(&mut file).with_context(|| {
-            format!("failed to parse GGUF header {}", files.gguf_path.display())
-        })?;
-
-        let arch = content
-            .metadata
-            .get("general.architecture")
-            .and_then(|v| v.to_string().ok())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| "qwen2".to_string());
-
-        let engine = match arch.as_str() {
-            "gemma3" | "gemma2" | "gemma" => {
-                let weights =
-                    quantized_gemma3::ModelWeights::from_gguf(content, &mut file, &device)
-                        .context("failed to load Gemma-3 GGUF weights")?;
-                LlmEngine::Gemma3(weights)
-            }
-            "qwen2" => {
-                let weights =
-                    quantized_qwen2::ModelWeights::from_gguf(content, &mut file, &device)
-                        .context("failed to load Qwen2 GGUF weights")?;
-                LlmEngine::Qwen2(weights)
-            }
-            "qwen3" => {
-                let weights =
-                    quantized_qwen3::ModelWeights::from_gguf(content, &mut file, &device)
-                        .context("failed to load Qwen3 GGUF weights")?;
-                LlmEngine::Qwen3(weights)
-            }
-            other => bail!(
-                "unsupported GGUF LLM architecture `{other}` (expected gemma3, qwen2, or qwen3)"
-            ),
-        };
+        let engine = WgpuLlmEngine::load(
+            &files.gguf_path,
+            &files.label,
+            allow_high_memory,
+            check_memory_safety,
+        )?;
 
         let mut stop_tokens = Vec::new();
-        for tok in ["<end_of_turn>", "<eos>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
+        for tok in [
+            "<end_of_turn>",
+            "<eos>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+        ] {
             if let Some(id) = tokenizer.token_to_id(tok) {
                 if !stop_tokens.contains(&id) {
                     stop_tokens.push(id);
@@ -127,23 +61,18 @@ impl CandleLlmTranslator {
             }
         }
         if stop_tokens.is_empty() {
-            stop_tokens.push(151_645);
-            stop_tokens.push(151_643);
+            stop_tokens.push(1);
+            stop_tokens.push(106);
         }
 
-        tracing::info!(
-            model = %files.label,
-            arch = %arch,
-            device = ?device,
-            load_ms = t0.elapsed().as_millis(),
-            "loaded in-process context-aware LLM translator"
+        let label = format!(
+            "{} [wgpu: {}, weights {} MiB, kv {} MiB]",
+            files.label, engine.adapter_name, engine.gpu_weights_mb, engine.kv_cache_mb
         );
 
-        let label = files.label.clone();
         Ok(Self {
             inner: Arc::new(Mutex::new(LoadedLlm {
                 engine,
-                device,
                 tokenizer,
                 stop_tokens,
                 label: label.clone(),
@@ -157,7 +86,7 @@ impl CandleLlmTranslator {
     }
 
     /// Translate `text` from `src_lang` into every requested target language in ONE context-aware
-    /// Metal GPU forward pass, using up to the last 2 source sentences for idiomatic accuracy.
+    /// GPU pass, reusing the cached system-prompt KV prefix across subtitle lines (`P23`).
     pub async fn translate_many_with_context(
         &self,
         text: &str,
@@ -173,8 +102,6 @@ impl CandleLlmTranslator {
         let src_norm = normalize_code(src_lang);
         let src_name = display_name(src_lang);
 
-        // Deduplicate unique target languages that actually differ from source language.
-        // Each unique entry is `(CODE_UPPER, DisplayName)`.
         let mut unique_targets: Vec<(String, String)> = Vec::new();
         let mut slot_to_unique: Vec<Option<usize>> = Vec::with_capacity(targets.len());
 
@@ -208,13 +135,7 @@ impl CandleLlmTranslator {
         let inner = Arc::clone(&self.inner);
         let input = trimmed.to_string();
         let orig_fallback = trimmed.to_string();
-        let ctx_lines: Vec<String> = context
-            .iter()
-            .rev()
-            .take(2)
-            .rev()
-            .cloned()
-            .collect();
+        let ctx_lines: Vec<String> = context.iter().rev().take(2).rev().cloned().collect();
 
         let translated_unique = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
             let t0 = Instant::now();
@@ -239,37 +160,22 @@ impl CandleLlmTranslator {
                 bail!("LLM tokenizer produced empty prompt");
             }
 
-            guard.engine.clear_kv_cache();
-
-            let device = guard.device.clone();
-            let prompt_tensor = Tensor::new(prompt_tokens.as_slice(), &device)?.unsqueeze(0)?;
-            let logits = guard.engine.forward(&prompt_tensor, 0)?;
-            let mut next_token = argmax_token(&logits)?;
-
-            let max_new_tokens = (unique_targets.len() * 48).clamp(48, 168);
-            let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
-            let mut pos = prompt_tokens.len();
-
-            for _ in 0..max_new_tokens {
-                if guard.stop_tokens.contains(&next_token) {
-                    break;
-                }
-                generated.push(next_token);
-
-                let step_input = Tensor::new(&[next_token], &device)?.unsqueeze(0)?;
-                let step_logits = guard.engine.forward(&step_input, pos)?;
-                pos += 1;
-                next_token = argmax_token(&step_logits)?;
-            }
+            let max_new_tokens = (unique_targets.len() * 44).clamp(44, 152);
+            let stop_tokens = guard.stop_tokens.clone();
+            let (generated, reused, prefill_ms, decode_ms) =
+                guard
+                    .engine
+                    .generate(&prompt_tokens, max_new_tokens, &stop_tokens)?;
 
             let raw_output = guard
                 .tokenizer
                 .decode(&generated, true)
                 .map_err(|e| anyhow::anyhow!("LLM tokenizer decode failed: {e}"))?;
-            let elapsed_ms = t0.elapsed().as_millis();
+
+            let total_ms = t0.elapsed().as_millis();
             let tok_count = generated.len();
-            let tok_per_sec = if elapsed_ms > 0 {
-                (tok_count as f64) * 1000.0 / (elapsed_ms as f64)
+            let decode_tok_s = if decode_ms > 0 {
+                (tok_count as f64) * 1000.0 / (decode_ms as f64)
             } else {
                 0.0
             };
@@ -284,10 +190,14 @@ impl CandleLlmTranslator {
                 model = %guard.label,
                 src = %src_name,
                 targets = ?unique_targets.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+                prompt_toks = prompt_tokens.len(),
+                kv_reused = reused,
+                prefill_ms,
+                decode_ms,
                 tokens = tok_count,
-                tok_s = format!("{tok_per_sec:.1}"),
-                llm_ms = elapsed_ms,
-                "translated subtitle via local LLM"
+                decode_tok_s = format!("{decode_tok_s:.1}"),
+                total_ms,
+                "translated subtitle via PWL-wgpu LLM"
             );
 
             Ok(parsed)
@@ -306,9 +216,9 @@ impl CandleLlmTranslator {
     }
 }
 
-impl SubtitleTranslator for CandleLlmTranslator {
+impl SubtitleTranslator for WgpuLlmTranslator {
     fn backend_name(&self) -> &'static str {
-        "llm"
+        "pwl-wgpu-llm"
     }
 
     fn translate_with_context<'a>(
@@ -325,12 +235,12 @@ impl SubtitleTranslator for CandleLlmTranslator {
     }
 }
 
-/// Lazy loader that downloads & initializes `CandleLlmTranslator` once on demand,
-/// enforcing a memory safety check before allocating wired GPU/RAM buffers.
+/// Lazy loader that downloads & initializes `WgpuLlmTranslator` once on demand,
+/// enforcing PWL's exact GGUF-header memory fit check before allocating GPU buffers.
 pub struct LazyLlmTranslator {
     model_spec: String,
     allow_high_memory: bool,
-    cell: OnceCell<Arc<CandleLlmTranslator>>,
+    cell: OnceCell<Arc<WgpuLlmTranslator>>,
 }
 
 impl LazyLlmTranslator {
@@ -342,16 +252,18 @@ impl LazyLlmTranslator {
         }
     }
 
-    pub async fn get_or_load(&self) -> Result<Arc<CandleLlmTranslator>> {
+    pub async fn get_or_load(&self) -> Result<Arc<WgpuLlmTranslator>> {
+        let allow_high_mem = self.allow_high_memory;
         let translator = self
             .cell
             .get_or_try_init(|| async {
                 let files = ensure_llm_model_ready(&self.model_spec).await?;
-                check_memory_safety(&files.label, files.estimated_ram_mb, self.allow_high_memory)?;
-                let loaded = tokio::task::spawn_blocking(move || CandleLlmTranslator::load(&files))
-                    .await
-                    .context("LLM loader task panicked")??;
-                Ok::<Arc<CandleLlmTranslator>, anyhow::Error>(Arc::new(loaded))
+                let loaded = tokio::task::spawn_blocking(move || {
+                    WgpuLlmTranslator::load(&files, allow_high_mem)
+                })
+                .await
+                .context("LLM loader task panicked")??;
+                Ok::<Arc<WgpuLlmTranslator>, anyhow::Error>(Arc::new(loaded))
             })
             .await?;
         Ok(Arc::clone(translator))
@@ -362,34 +274,34 @@ impl LazyLlmTranslator {
     }
 }
 
-/// Refuse to allocate a multi-gigabyte wired Metal GPU model on systems with insufficient
-/// total or available RAM so we never starve WindowServer / cause a macOS GPU watchdog panic.
-fn check_memory_safety(label: &str, estimated_ram_mb: u64, allow_high_memory: bool) -> Result<()> {
+/// Refuse to allocate a GPU model when total or available RAM headroom is too small so we never
+/// starve macOS WindowServer or trigger unified-memory swap thrashing.
+pub fn check_memory_safety(label: &str, exact_gpu_mb: u64, allow_high_memory: bool) -> Result<()> {
     if let Some(total_mb) = detect_total_ram_mb() {
-        // On <= 16 GB unified-memory machines, block >2.5 GB LLM allocations unless explicitly forced.
-        if !allow_high_memory && total_mb <= 17_408 && estimated_ram_mb > 2500 {
+        // On <= 16 GiB unified-memory machines, cap auto GPU allocation at ~3.2 GiB
+        // (with PWL's CPU-side embeddings, Gemma-3-1B is ~0.9 GiB and Gemma-3-4B is ~2.6 GiB).
+        if !allow_high_memory && total_mb <= 17_408 && exact_gpu_mb > 3200 {
             bail!(
-                "refusing to load {label} (~{estimated_ram_mb} MiB wired GPU/RAM) on a {} GiB machine \
-                 to prevent macOS GPU memory exhaustion. Use `--translator nllb` (CPU, ~600 MiB) or \
-                 `--llm-model gemma3-1b` (~1.5 GiB), or pass `--allow-high-memory` if you have plenty of free RAM.",
+                "refusing to load {label} (exact GPU fit ~{exact_gpu_mb} MiB) on a {} GiB machine \
+                 to prevent GPU memory exhaustion. Use `--translator nllb` or `--llm-model gemma3-1b`, \
+                 or pass `--allow-high-memory`.",
                 total_mb / 1024
             );
         }
-        // Even with `--allow-high-memory`, require total RAM >= 2.5x the model footprint.
-        if total_mb < estimated_ram_mb.saturating_mul(2) {
+        if total_mb < exact_gpu_mb.saturating_mul(2) {
             bail!(
-                "refusing to load {label} (~{estimated_ram_mb} MiB) on a {} MiB system",
+                "refusing to load {label} (~{exact_gpu_mb} MiB) on a {} MiB system",
                 total_mb
             );
         }
     }
 
     if let Some(avail_mb) = detect_available_ram_mb() {
-        let required_headroom = estimated_ram_mb.saturating_add(1536);
+        let required_headroom = exact_gpu_mb.saturating_add(1536);
         if !allow_high_memory && avail_mb < required_headroom {
             bail!(
                 "insufficient free RAM headroom for {label}: ~{avail_mb} MiB available, \
-                 need at least ~{required_headroom} MiB (model + 1.5 GiB OS safety margin). \
+                 need at least ~{required_headroom} MiB (exact GPU fit + 1.5 GiB OS safety margin). \
                  Close memory-heavy apps or use `--translator nllb`."
             );
         }
@@ -476,28 +388,6 @@ fn parse_vm_stat_pages(line: &str, prefix: &str) -> Option<u64> {
     rest.trim().trim_end_matches('.').parse().ok()
 }
 
-fn select_best_device() -> Device {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(dev) = Device::new_metal(0) {
-            return dev;
-        }
-    }
-    #[cfg(feature = "cuda")]
-    {
-        if let Ok(dev) = Device::new_cuda(0) {
-            return dev;
-        }
-    }
-    Device::Cpu
-}
-
-fn argmax_token(logits: &Tensor) -> Result<u32> {
-    let flat = logits.flatten_all()?;
-    let idx = flat.argmax(0)?.to_scalar::<u32>()?;
-    Ok(idx)
-}
-
 fn normalize_code(input: &str) -> String {
     if let Some(info) = find_language(input) {
         return info.code.to_string();
@@ -523,6 +413,8 @@ fn build_chat_prompt(
         ctx_block.push('\n');
     }
 
+    // Keep the system instruction prefix 100% IDENTICAL across cues so PWL's P23 KV-cache
+    // prefix reuse skips prefilling the entire instruction block on every subtitle!
     let (system_prompt, user_prompt) = if targets.len() == 1 {
         let (_, ref tgt_name) = targets[0];
         let sys = format!(
@@ -568,6 +460,11 @@ fn build_chat_prompt(
              <|im_start|>user\n{user_prompt}<|im_end|>\n\
              <|im_start|>assistant\n<think>\n\n</think>\n"
         ),
+        PromptStyle::Llama => format!(
+            "<|start_header_id|>system<|end_header_id|>\n\n{system_prompt}<|eot_id|>\
+             <|start_header_id|>user<|end_header_id|>\n\n{user_prompt}<|eot_id|>\
+             <|start_header_id|>assistant<|end_header_id|>\n\n"
+        ),
     }
 }
 
@@ -577,7 +474,6 @@ fn clean_single_line(raw: &str) -> String {
         .strip_prefix("</think>")
         .unwrap_or(raw.trim())
         .trim();
-    // Take first non-empty line and strip accidental surrounding quotes.
     let first = trimmed
         .lines()
         .map(str::trim)
@@ -614,7 +510,10 @@ fn parse_multilang_output(raw: &str, targets: &[(String, String)]) -> Vec<String
             continue;
         }
         for (i, (code, name)) in targets.iter().enumerate() {
-            if key == *code || key == name.to_ascii_uppercase() || key.starts_with(&format!("{code} ")) {
+            if key == *code
+                || key == name.to_ascii_uppercase()
+                || key.starts_with(&format!("{code} "))
+            {
                 results[i] = value.clone();
                 break;
             }

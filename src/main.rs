@@ -1,5 +1,6 @@
 mod ebml;
 mod fmp4;
+mod gguf;
 mod languages;
 mod llm_translator;
 mod models;
@@ -8,6 +9,8 @@ mod sentence;
 mod transcriber;
 mod translator;
 mod vad;
+mod wgpu_llm;
+mod wgsl_kernels;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -7,18 +7,19 @@ description = "Cross-platform Rust delay-proxy for VLC that injects live multili
 [features]
 default = []
 vulkan = ["whisper-rs/vulkan"]
-cuda = ["whisper-rs/cuda", "ct2rs/cuda", "candle-core/cuda", "candle-transformers/cuda"]
+cuda = ["whisper-rs/cuda", "ct2rs/cuda"]
 
 [dependencies]
 anyhow = "1.0"
 axum = "0.8"
+bytemuck = { version = "1.25", features = ["derive"] }
 bytes = "1.10"
-candle-core = "0.11.1"
-candle-transformers = "0.11.1"
 clap = { version = "4.5", features = ["derive"] }
 ct2rs = { version = "0.11.3", default-features = false, features = ["tokenizers", "ruy"] }
 dirs = "6.0"
 futures = "0.3"
+half = "2.7"
+pollster = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
@@ -26,10 +27,9 @@ tokio = { version = "1.45", features = ["full"] }
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "30.0"
 whisper-rs = { version = "0.16.0", features = ["tracing_backend"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-candle-core = { version = "0.11.1", features = ["metal", "accelerate"] }
-candle-transformers = { version = "0.11.1", features = ["metal", "accelerate"] }
 whisper-rs = { version = "0.16.0", features = ["metal", "tracing_backend"] }
 ct2rs = { version = "0.11.3", default-features = false, features = ["tokenizers", "ruy", "accelerate"] }

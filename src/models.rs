@@ -151,6 +151,7 @@ pub struct LlmModelFiles {
     pub tokenizer_path: PathBuf,
     pub label: String,
     /// Approximate peak wired GPU/RAM footprint in MiB (weights + KV cache + runtime).
+    #[allow(dead_code)]
     pub estimated_ram_mb: u64,
 }
 
