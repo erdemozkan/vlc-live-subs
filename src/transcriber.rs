@@ -1,0 +1,300 @@
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+
+use crate::ebml::SubtitleCue;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Result of transcribing one audio segment, including Whisper's detected ISO-639-1 language code.
+#[derive(Debug, Clone)]
+pub struct TranscribeOutput {
+    pub cues: Vec<SubtitleCue>,
+    pub detected_lang: String,
+}
+
+/// Pluggable speech-to-text backend.
+pub trait Transcriber: Send + Sync {
+    /// Transcribe a chunk of 16 kHz mono f32 PCM samples starting at `chunk_start_ms`.
+    /// If `src_lang` is `Some("de")` / `Some("it")` etc., pins Whisper to that language;
+    /// if `None`, Whisper auto-detects the spoken language.
+    /// `initial_prompt` optionally supplies the previous ~16 words for stream-local continuity.
+    fn transcribe_chunk<'a>(
+        &'a self,
+        pcm_16k: &'a [f32],
+        chunk_start_ms: u64,
+        chunk_duration_ms: u64,
+        src_lang: Option<&'a str>,
+        initial_prompt: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TranscribeOutput>>;
+}
+
+/// Zero-dependency demo transcriber that inspects the real 16 kHz PCM audio tee
+/// and emits live timestamped UTF-8 captions proving end-to-end delay-buffer sync.
+pub struct DemoTranscriber;
+
+impl Transcriber for DemoTranscriber {
+    fn transcribe_chunk<'a>(
+        &'a self,
+        pcm_16k: &'a [f32],
+        chunk_start_ms: u64,
+        chunk_duration_ms: u64,
+        src_lang: Option<&'a str>,
+        _initial_prompt: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TranscribeOutput>> {
+        let detected = src_lang.unwrap_or("en").to_string();
+        Box::pin(async move {
+            let db = rms_db(pcm_16k);
+            let ts = format_mm_ss(chunk_start_ms);
+            let text = if db > -45.0 {
+                format!("[{ts}] Rust Live Proxy synced • audio {db:.0} dBFS")
+            } else {
+                format!("[{ts}] Rust Live Proxy synced • (quiet / silence)")
+            };
+            Ok(TranscribeOutput {
+                cues: vec![SubtitleCue {
+                    start_ms: chunk_start_ms,
+                    duration_ms: chunk_duration_ms.saturating_sub(50).max(500),
+                    text,
+                }],
+                detected_lang: detected,
+            })
+        })
+    }
+}
+
+/// In-process open-source Whisper transcriber powered by `whisper-rs` (`whisper.cpp`).
+/// Uses Metal automatically on Apple Silicon, Vulkan/CUDA when compiled with those features,
+/// and fast multi-threaded CPU SIMD as a universal fallback.
+pub struct WhisperRsTranscriber {
+    // Keep `_ctx` alive alongside the reusable `WhisperState` so Metal/KV buffers stay warm.
+    _ctx: Arc<WhisperContext>,
+    state: Arc<Mutex<WhisperState>>,
+    language: Option<String>,
+    translate: bool,
+    threads: i32,
+}
+
+impl WhisperRsTranscriber {
+    pub fn load(
+        model_path: &Path,
+        language: Option<String>,
+        translate: bool,
+        use_gpu: bool,
+    ) -> Result<Self> {
+        whisper_rs::install_logging_hooks();
+
+        let mut ctx_params = WhisperContextParameters::default();
+        ctx_params.use_gpu(use_gpu);
+
+        let path_str = model_path
+            .to_str()
+            .context("model path contains invalid UTF-8")?;
+
+        let t0 = Instant::now();
+        let ctx = WhisperContext::new_with_params(path_str, ctx_params)
+            .with_context(|| format!("failed to load Whisper model from {}", model_path.display()))?;
+        let state = ctx
+            .create_state()
+            .context("failed to allocate initial WhisperState")?;
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 6) as i32)
+            .unwrap_or(4);
+
+        let lang = language.filter(|l| !l.is_empty() && l != "auto");
+
+        tracing::info!(
+            model = %model_path.display(),
+            load_ms = t0.elapsed().as_millis(),
+            language = ?lang.as_deref().unwrap_or("auto"),
+            translate,
+            use_gpu,
+            threads,
+            "loaded in-process Whisper model"
+        );
+
+        Ok(Self {
+            _ctx: Arc::new(ctx),
+            state: Arc::new(Mutex::new(state)),
+            language: lang,
+            translate,
+            threads,
+        })
+    }
+}
+
+impl Transcriber for WhisperRsTranscriber {
+    fn transcribe_chunk<'a>(
+        &'a self,
+        pcm_16k: &'a [f32],
+        chunk_start_ms: u64,
+        chunk_duration_ms: u64,
+        src_lang: Option<&'a str>,
+        initial_prompt: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<TranscribeOutput>> {
+        let pcm = pcm_16k.to_vec();
+        let state = Arc::clone(&self.state);
+        let language = src_lang
+            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
+            .map(str::to_string)
+            .or_else(|| self.language.clone());
+        let prompt = initial_prompt
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let translate = self.translate;
+        let threads = self.threads;
+
+        Box::pin(async move {
+            // Fast silence gate before invoking Whisper.
+            if rms_db(&pcm) < -45.0 {
+                return Ok(TranscribeOutput {
+                    cues: Vec::new(),
+                    detected_lang: language.unwrap_or_else(|| "en".to_string()),
+                });
+            }
+
+            tokio::task::spawn_blocking(move || {
+                let t0 = Instant::now();
+                let mut guard = state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("WhisperState mutex poisoned"))?;
+
+                let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+                params.set_n_threads(threads);
+                params.set_language(language.as_deref());
+                params.set_translate(translate);
+                // Disable Whisper temperature fallback retries (which can 5x latency and produce
+                // high-temperature gibberish on live TV background music).
+                params.set_temperature(0.0);
+                params.set_temperature_inc(0.0);
+                // Keep internal token history isolated across concurrent streams,
+                // while providing stream-local continuity via `initial_prompt`.
+                params.set_no_context(true);
+                if let Some(ref p) = prompt {
+                    params.set_initial_prompt(p);
+                }
+                params.set_suppress_blank(true);
+                params.set_suppress_nst(true);
+                params.set_no_speech_thold(0.85);
+                params.set_print_special(false);
+                params.set_print_progress(false);
+                params.set_print_realtime(false);
+                params.set_print_timestamps(false);
+
+                guard
+                    .full(params, &pcm)
+                    .context("whisper.cpp full() inference failed")?;
+
+                let detected_lang = if let Some(ref pinned) = language {
+                    pinned.clone()
+                } else {
+                    let lang_id = guard.full_lang_id_from_state();
+                    whisper_rs::get_lang_str(lang_id)
+                        .unwrap_or("en")
+                        .to_string()
+                };
+
+                let mut cues = Vec::new();
+                for seg in guard.as_iter() {
+                    if seg.no_speech_probability() > 0.88 {
+                        continue;
+                    }
+                    let raw_text = seg.to_str_lossy().unwrap_or_default();
+                    let cleaned = clean_whisper_text(&raw_text);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+
+                    // Whisper timestamps are in centiseconds (10 ms units) relative to this chunk.
+                    let rel_start_ms = (seg.start_timestamp().max(0) as u64) * 10;
+                    let rel_end_ms = (seg.end_timestamp().max(0) as u64) * 10;
+                    let seg_start = chunk_start_ms + rel_start_ms.min(chunk_duration_ms);
+                    // Never inflate a cue past the end of its own audio chunk so fast dialogue
+                    // never cascades late into the next utterance.
+                    let max_dur_in_chunk = chunk_duration_ms
+                        .saturating_sub(rel_start_ms)
+                        .max(350);
+                    let raw_dur = rel_end_ms.saturating_sub(rel_start_ms);
+                    let seg_dur = if raw_dur == 0 {
+                        max_dur_in_chunk
+                    } else {
+                        raw_dur.clamp(350, max_dur_in_chunk)
+                    };
+
+                    cues.push(SubtitleCue {
+                        start_ms: seg_start,
+                        duration_ms: seg_dur,
+                        text: cleaned,
+                    });
+                }
+
+                // Trim intra-chunk cues so back-to-back segments never overlap or push each other late.
+                for i in 0..cues.len().saturating_sub(1) {
+                    let next_start = cues[i + 1].start_ms;
+                    let max_dur = next_start.saturating_sub(cues[i].start_ms).saturating_sub(20);
+                    if max_dur >= 200 && cues[i].duration_ms > max_dur {
+                        cues[i].duration_ms = max_dur;
+                    }
+                }
+
+                tracing::info!(
+                    chunk_start_ms,
+                    lang = %detected_lang,
+                    infer_ms = t0.elapsed().as_millis(),
+                    cues = cues.len(),
+                    "transcribed audio chunk"
+                );
+                Ok(TranscribeOutput {
+                    cues,
+                    detected_lang,
+                })
+            })
+            .await
+            .context("Whisper blocking task panicked")?
+        })
+    }
+}
+
+/// Filter out empty strings and common non-speech Whisper artifacts like `[Music]` or `(blank)`.
+fn clean_whisper_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.starts_with('(') && trimmed.ends_with(')'))
+    {
+        return String::new();
+    }
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn rms_db(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return -100.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms < 1e-6 {
+        -100.0
+    } else {
+        (20.0 * rms.log10()) as f32
+    }
+}
+
+fn format_mm_ss(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
+}
