@@ -103,8 +103,10 @@ impl WhisperRsTranscriber {
             .create_state()
             .context("failed to allocate initial WhisperState")?;
 
+        // Cap CPU threads at 4 so Apple Silicon stays on Performance cores and avoids
+        // E-core synchronization stalls (same win we measured on NLLB-200).
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 6) as i32)
+            .map(|n| n.get().clamp(2, 4) as i32)
             .unwrap_or(4);
 
         let lang = language.filter(|l| !l.is_empty() && l != "auto");
@@ -183,6 +185,11 @@ impl Transcriber for WhisperRsTranscriber {
                 params.set_suppress_blank(true);
                 params.set_suppress_nst(true);
                 params.set_no_speech_thold(0.85);
+                // Guard against Whisper repeat-loop hallucinations on music/promo bumpers
+                // (e.g. emitting the same phrase 50x at 200 ms intervals).
+                params.set_entropy_thold(2.4);
+                params.set_logprob_thold(-1.0);
+                params.set_max_tokens(96);
                 params.set_print_special(false);
                 params.set_print_progress(false);
                 params.set_print_realtime(false);
@@ -201,7 +208,9 @@ impl Transcriber for WhisperRsTranscriber {
                         .to_string()
                 };
 
-                let mut cues = Vec::new();
+                let mut cues: Vec<SubtitleCue> = Vec::new();
+                let mut prev_norm = String::new();
+                let mut repeat_run: usize = 0;
                 for seg in guard.as_iter() {
                     if seg.no_speech_probability() > 0.88 {
                         continue;
@@ -211,6 +220,24 @@ impl Transcriber for WhisperRsTranscriber {
                     if cleaned.is_empty() {
                         continue;
                     }
+
+                    // Collapse Whisper repeat-loop hallucinations within a single chunk
+                    // (e.g. 50 identical 200 ms segments during background music).
+                    let norm = normalize_for_dedup(&cleaned);
+                    if !norm.is_empty() && norm == prev_norm {
+                        repeat_run += 1;
+                        if repeat_run >= 3 {
+                            tracing::debug!(
+                                text = %cleaned,
+                                repeat_run,
+                                "stopped Whisper intra-chunk repeat loop"
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+                    prev_norm = norm;
+                    repeat_run = 0;
 
                     // Whisper timestamps are in centiseconds (10 ms units) relative to this chunk.
                     let rel_start_ms = (seg.start_timestamp().max(0) as u64) * 10;
@@ -290,6 +317,16 @@ fn rms_db(samples: &[f32]) -> f32 {
     } else {
         (20.0 * rms.log10()) as f32
     }
+}
+
+fn normalize_for_dedup(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn format_mm_ss(ms: u64) -> String {

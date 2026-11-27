@@ -31,6 +31,8 @@ pub struct SentenceAccumulator {
     pause_flush_ms: u64,
     /// Rolling recent words used as Whisper's `initial_prompt` for continuity across chunks.
     recent_words: Vec<String>,
+    /// Last emitted normalized text + its `end_ms` to suppress Whisper repeat-loop hallucinations.
+    last_emitted: Option<(String, u64)>,
 }
 
 impl SentenceAccumulator {
@@ -42,7 +44,27 @@ impl SentenceAccumulator {
             max_hold_ms,
             pause_flush_ms: 900,
             recent_words: Vec::new(),
+            last_emitted: None,
         }
+    }
+
+    fn accept_completed(&mut self, sent: CompletedSentence) -> Option<CompletedSentence> {
+        let norm = normalize_sentence(&sent.text);
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some((ref prev_norm, prev_end)) = self.last_emitted {
+            if *prev_norm == norm && sent.start_ms <= prev_end.saturating_add(4000) {
+                tracing::debug!(
+                    text = %sent.text,
+                    start_ms = sent.start_ms,
+                    "suppressed duplicate Whisper repeat-loop sentence"
+                );
+                return None;
+            }
+        }
+        self.last_emitted = Some((norm, sent.end_ms));
+        Some(sent)
     }
 
     /// Last ~16 words of confirmed transcript for Whisper `initial_prompt` continuity.
@@ -86,7 +108,9 @@ impl SentenceAccumulator {
         if let Some(ref p) = self.pending {
             if start_ms.saturating_sub(p.end_ms) >= self.pause_flush_ms {
                 if let Some(prev) = self.pending.take() {
-                    ready.push(into_completed(prev));
+                    if let Some(c) = self.accept_completed(into_completed(prev)) {
+                        ready.push(c);
+                    }
                 }
             }
         }
@@ -117,12 +141,24 @@ impl SentenceAccumulator {
                 let head = p.text[..split_byte].trim().to_string();
                 let tail = p.text[split_byte..].trim().to_string();
                 if tail.is_empty() {
-                    ready.push(CompletedSentence {
+                    // Whisper frequently appends a fake `.` at the end of a short cut-off clause
+                    // ending in a dangling preposition/article/auxiliary (e.g. "are all pushing for.",
+                    // "from this war is."). Strip that fake `.` and keep merging until a real end
+                    // or `max_hold_ms` / `pause_flush_ms`.
+                    let held_ms = p.end_ms.saturating_sub(p.start_ms);
+                    if held_ms < self.max_hold_ms && ends_with_dangling_period(&head) {
+                        p.text = head.trim_end_matches('.').trim_end().to_string();
+                        self.pending = Some(p);
+                        break;
+                    }
+                    if let Some(c) = self.accept_completed(CompletedSentence {
                         start_ms: p.start_ms,
                         end_ms: p.end_ms,
                         text: head,
                         detected_lang: p.detected_lang,
-                    });
+                    }) {
+                        ready.push(c);
+                    }
                 } else {
                     let total_chars = (head.chars().count() + tail.chars().count()).max(1);
                     let dur = p.end_ms.saturating_sub(p.start_ms);
@@ -130,12 +166,14 @@ impl SentenceAccumulator {
                         .start_ms
                         .saturating_add(dur * head.chars().count() as u64 / total_chars as u64)
                         .clamp(p.start_ms + 200, p.end_ms.saturating_sub(150).max(p.start_ms + 200));
-                    ready.push(CompletedSentence {
+                    if let Some(c) = self.accept_completed(CompletedSentence {
                         start_ms: p.start_ms,
                         end_ms: split_ms,
                         text: head,
                         detected_lang: p.detected_lang.clone(),
-                    });
+                    }) {
+                        ready.push(c);
+                    }
                     p.start_ms = split_ms;
                     p.text = tail;
                     self.pending = Some(p);
@@ -159,20 +197,22 @@ impl SentenceAccumulator {
                         .start_ms
                         .saturating_add(dur * head.chars().count() as u64 / total_chars as u64)
                         .clamp(p.start_ms + 250, p.end_ms.saturating_sub(150).max(p.start_ms + 250));
-                    ready.push(CompletedSentence {
+                    if let Some(c) = self.accept_completed(CompletedSentence {
                         start_ms: p.start_ms,
                         end_ms: split_ms,
                         text: head,
                         detected_lang: p.detected_lang.clone(),
-                    });
+                    }) {
+                        ready.push(c);
+                    }
                     self.pending = Some(PendingSentence {
                         start_ms: split_ms,
                         end_ms: p.end_ms,
                         text: tail,
                         detected_lang: p.detected_lang,
                     });
-                } else {
-                    ready.push(into_completed(p));
+                } else if let Some(c) = self.accept_completed(into_completed(p)) {
+                    ready.push(c);
                 }
             }
         }
@@ -196,7 +236,8 @@ impl SentenceAccumulator {
             None => false,
         };
         if should_flush {
-            self.pending.take().map(into_completed)
+            let p = self.pending.take()?;
+            self.accept_completed(into_completed(p))
         } else {
             None
         }
@@ -204,7 +245,8 @@ impl SentenceAccumulator {
 
     /// Flush any pending speech at end-of-stream.
     pub fn flush(&mut self) -> Option<CompletedSentence> {
-        self.pending.take().map(into_completed)
+        let p = self.pending.take()?;
+        self.accept_completed(into_completed(p))
     }
 }
 
@@ -215,6 +257,89 @@ fn into_completed(p: PendingSentence) -> CompletedSentence {
         text: p.text,
         detected_lang: p.detected_lang,
     }
+}
+
+fn normalize_sentence(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Detect when Whisper ends an incomplete clause with a fake `.` right after a dangling
+/// preposition, article, conjunction, or auxiliary verb (e.g. `"are all pushing for."`,
+/// `"from this war is."`, `"Initially related to."`).
+fn ends_with_dangling_period(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.ends_with('.') || trimmed.ends_with("...") {
+        return false;
+    }
+    let without_dot = trimmed.trim_end_matches('.').trim_end();
+    let last_word = without_dot
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphabetic())
+        .to_ascii_lowercase();
+    matches!(
+        last_word.as_str(),
+        "a" | "an"
+            | "the"
+            | "of"
+            | "to"
+            | "in"
+            | "for"
+            | "with"
+            | "on"
+            | "at"
+            | "by"
+            | "from"
+            | "into"
+            | "about"
+            | "and"
+            | "or"
+            | "but"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "all"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "could"
+            | "would"
+            | "should"
+            | "can"
+            | "will"
+            | "must"
+            | "have"
+            | "has"
+            | "had"
+            | "der"
+            | "die"
+            | "das"
+            | "den"
+            | "dem"
+            | "ein"
+            | "eine"
+            | "einen"
+            | "und"
+            | "oder"
+            | "aber"
+            | "für"
+            | "mit"
+            | "von"
+            | "zu"
+            | "auf"
+            | "bei"
+    )
 }
 
 /// Find the byte index immediately after the first genuine sentence-ending punctuation
@@ -515,5 +640,28 @@ mod tests {
             format!("{} {}", cues[0].2[1], cues[1].2[1]),
             "Federal hükümet bugün Berlin'de tüm vatandaşlar için çok önemli yeni bir yasa çıkardı."
         );
+    }
+
+    #[test]
+    fn suppresses_whisper_repeat_loop() {
+        let mut acc = SentenceAccumulator::for_delay_ms(7000);
+        let r1 = acc.push_fragment(267_200, 267_400, "The green revolution.", "en");
+        assert_eq!(r1.len(), 1);
+        // Repeating the identical phrase 200 ms later must be suppressed.
+        let r2 = acc.push_fragment(267_400, 267_600, "The green revolution.", "en");
+        assert!(r2.is_empty());
+        let r3 = acc.push_fragment(267_600, 267_800, "The green revolution.", "en");
+        assert!(r3.is_empty());
+    }
+
+    #[test]
+    fn holds_dangling_preposition_with_fake_whisper_period() {
+        let mut acc = SentenceAccumulator::for_delay_ms(7000);
+        // Whisper often terminates cut-off clauses with a fake `.` after a preposition/auxiliary.
+        let r1 = acc.push_fragment(1000, 2400, "are all pushing for.", "en");
+        assert!(r1.is_empty());
+        let r2 = acc.push_fragment(2450, 3600, "higher prices.", "en");
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].text, "are all pushing for higher prices.");
     }
 }

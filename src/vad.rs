@@ -38,13 +38,15 @@ pub struct VadConfig {
 impl VadConfig {
     /// Derive sensible real-time VAD bounds from the proxy's `delay_ms` budget.
     pub fn for_delay_ms(delay_ms: u64) -> Self {
-        // Keep individual VAD chunks crisp (~2.5-3.0s) so multiple clauses easily arrive inside
-        // `SentenceAccumulator::max_hold_ms` and merge into complete sentences before translation.
-        let max_utterance_ms = (delay_ms / 3).clamp(2200, 2800);
+        // Hold full natural sentences (3.8-4.8 s) before dip-splitting so Whisper hears
+        // whole clauses instead of 1.5 s half-words (also cuts Whisper CPU encoder calls ~2.5x!).
+        // Require 500 ms of silence to finalize a phrase so 250-350 ms mid-sentence breaths
+        // don't chop sentences in half.
+        let max_utterance_ms = delay_ms.saturating_sub(2500).clamp(3600, 4800);
         Self {
             speech_threshold: 0.45,
             silence_threshold: 0.35,
-            min_silence_ms: 280,
+            min_silence_ms: 500,
             min_speech_ms: 350,
             max_utterance_ms,
         }
