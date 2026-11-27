@@ -1009,7 +1009,11 @@ async fn run_fmp4_delay_loop(
     let mut pending_moof: Option<crate::fmp4::Mp4Box> = None;
     let mut delay_queue: VecDeque<BufferedFragment> = VecDeque::new();
     let mut playback_origin: Option<(std::time::Instant, u64)> = None;
-    let min_wall_age = std::time::Duration::from_millis(config.delay_ms.min(800));
+    // Keep every fragment buffered at least ~2.5s (or delay_ms/2) in wall-clock time AND
+    // hold a real media cushion so a brief upstream HLS dip never causes `within_pace` to
+    // dump fresh bursts at 10x speed (which both starves VLC and outruns Whisper+LLM!).
+    let min_wall_age = std::time::Duration::from_millis((config.delay_ms / 2).clamp(800, 2800));
+    let min_buffer_floor_ms = (config.delay_ms / 4).min(1500);
     let mut pace_tick = tokio::time::interval(std::time::Duration::from_millis(100));
     pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1077,24 +1081,33 @@ async fn run_fmp4_delay_loop(
         let base = base_ts_ms.unwrap_or(0);
         while delay_queue.len() >= 2 {
             let oldest = delay_queue.front().unwrap();
+            let buffered_ahead = newest_ts_ms.saturating_sub(oldest.ts_ms);
 
             let ready = if let Some((origin_wall, origin_ts)) = playback_origin {
                 // Once primed, pace smoothly at 1.0x real time with a 1.5s cushion for VLC,
-                // while still ensuring each fragment sat at least `min_wall_age` for Whisper.
+                // NEVER draining below `min_buffer_floor_ms` so 6s HLS bursts stay smooth and
+                // Whisper + LLM always finish before the video fragment is released.
                 let elapsed_ms = origin_wall.elapsed().as_millis() as u64;
                 let media_offset = oldest.ts_ms.saturating_sub(origin_ts);
-                let buffered_ahead = newest_ts_ms.saturating_sub(oldest.ts_ms);
+                // If an upstream HLS hiccup caused wall clock to run >3s ahead of media,
+                // re-anchor `playback_origin` so we resume at 1.0x instead of dumping a burst!
+                if elapsed_ms > media_offset.saturating_add(3000) {
+                    playback_origin = Some((std::time::Instant::now(), oldest.ts_ms));
+                }
+                let (origin_wall, origin_ts) = playback_origin.unwrap();
+                let elapsed_ms = origin_wall.elapsed().as_millis() as u64;
+                let media_offset = oldest.ts_ms.saturating_sub(origin_ts);
                 let within_pace = media_offset <= elapsed_ms.saturating_add(1500);
-                // Only force-drain if upstream buffer grows far beyond delay_ms (+8s),
-                // preventing 6s HLS segment bursts from outrunning Whisper.
+                let has_cushion = buffered_ahead >= min_buffer_floor_ms;
+                // Only force-drain if upstream buffer grows far beyond delay_ms (+8s).
                 let overfull = buffered_ahead > config.delay_ms.saturating_add(8000);
-                oldest.received_at.elapsed() >= min_wall_age && (within_pace || overfull)
+                oldest.received_at.elapsed() >= min_wall_age
+                    && ((within_pace && has_cushion) || overfull)
             } else {
                 // Initial priming: wait until we hold `config.delay_ms` of media AND enough
-                // wall-clock time (1.5s) for the very first Whisper transcription to complete.
-                let prime_age = std::time::Duration::from_millis(config.delay_ms.min(1500));
-                newest_ts_ms.saturating_sub(oldest.ts_ms) >= config.delay_ms
-                    && oldest.received_at.elapsed() >= prime_age
+                // wall-clock time (2.5s) for the very first Whisper + LLM pass to complete.
+                let prime_age = std::time::Duration::from_millis(config.delay_ms.min(2500));
+                buffered_ahead >= config.delay_ms && oldest.received_at.elapsed() >= prime_age
             };
 
             if !ready {
