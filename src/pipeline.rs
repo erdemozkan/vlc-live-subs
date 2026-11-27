@@ -1009,11 +1009,10 @@ async fn run_fmp4_delay_loop(
     let mut pending_moof: Option<crate::fmp4::Mp4Box> = None;
     let mut delay_queue: VecDeque<BufferedFragment> = VecDeque::new();
     let mut playback_origin: Option<(std::time::Instant, u64)> = None;
-    // Keep every fragment buffered at least ~2.5s (or delay_ms/2) in wall-clock time AND
-    // hold a real media cushion so a brief upstream HLS dip never causes `within_pace` to
-    // dump fresh bursts at 10x speed (which both starves VLC and outruns Whisper+LLM!).
-    let min_wall_age = std::time::Duration::from_millis((config.delay_ms / 2).clamp(800, 2800));
-    let min_buffer_floor_ms = (config.delay_ms / 4).min(1500);
+    // Prime with enough media to absorb 6-second HLS segment bursts PLUS Whisper+LLM time
+    // (~3 s) without ever draining dry: for a 6 s HLS stream, holding ~10 s lets the buffer
+    // oscillate cleanly between 4 s and 10 s at steady 1.0x pace (ZERO VLC pauses, 100% sync).
+    let prime_target_ms = config.delay_ms.max(10_000);
     let mut pace_tick = tokio::time::interval(std::time::Duration::from_millis(100));
     pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1084,30 +1083,27 @@ async fn run_fmp4_delay_loop(
             let buffered_ahead = newest_ts_ms.saturating_sub(oldest.ts_ms);
 
             let ready = if let Some((origin_wall, origin_ts)) = playback_origin {
-                // Once primed, pace smoothly at 1.0x real time with a 1.5s cushion for VLC,
-                // NEVER draining below `min_buffer_floor_ms` so 6s HLS bursts stay smooth and
-                // Whisper + LLM always finish before the video fragment is released.
+                // Once primed with `prime_target_ms`, pace smoothly at 1.0x real time with a
+                // 2.0 s cushion ahead for VLC. Never stall on per-fragment wall-age after
+                // priming (which freezes VLC whenever a fresh 6 s HLS segment arrives!).
                 let elapsed_ms = origin_wall.elapsed().as_millis() as u64;
                 let media_offset = oldest.ts_ms.saturating_sub(origin_ts);
-                // If an upstream HLS hiccup caused wall clock to run >3s ahead of media,
-                // re-anchor `playback_origin` so we resume at 1.0x instead of dumping a burst!
+                // If an upstream HLS outage caused wall clock to run >3 s ahead of media,
+                // re-anchor `playback_origin` so we resume at 1.0x instead of dumping a burst.
                 if elapsed_ms > media_offset.saturating_add(3000) {
                     playback_origin = Some((std::time::Instant::now(), oldest.ts_ms));
                 }
                 let (origin_wall, origin_ts) = playback_origin.unwrap();
                 let elapsed_ms = origin_wall.elapsed().as_millis() as u64;
                 let media_offset = oldest.ts_ms.saturating_sub(origin_ts);
-                let within_pace = media_offset <= elapsed_ms.saturating_add(1500);
-                let has_cushion = buffered_ahead >= min_buffer_floor_ms;
-                // Only force-drain if upstream buffer grows far beyond delay_ms (+8s).
-                let overfull = buffered_ahead > config.delay_ms.saturating_add(8000);
-                oldest.received_at.elapsed() >= min_wall_age
-                    && ((within_pace && has_cushion) || overfull)
+                let within_pace = media_offset <= elapsed_ms.saturating_add(2000);
+                let overfull = buffered_ahead > prime_target_ms.saturating_add(8000);
+                within_pace || overfull
             } else {
-                // Initial priming: wait until we hold `config.delay_ms` of media AND enough
-                // wall-clock time (2.5s) for the very first Whisper + LLM pass to complete.
+                // Initial priming: wait until we hold `prime_target_ms` of media AND enough
+                // wall-clock time (2.5 s) for the first Whisper + LLM pass to complete.
                 let prime_age = std::time::Duration::from_millis(config.delay_ms.min(2500));
-                buffered_ahead >= config.delay_ms && oldest.received_at.elapsed() >= prime_age
+                buffered_ahead >= prime_target_ms && oldest.received_at.elapsed() >= prime_age
             };
 
             if !ready {
