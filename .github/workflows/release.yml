@@ -112,13 +112,15 @@ jobs:
     needs: [build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - uses: actions/checkout@v4
       - name: Copy universal installer scripts
-        run: cp packaging/install.sh packaging/install.ps1 artifacts/
+        run: |
+          mkdir -p artifacts
+          cp packaging/install.sh packaging/install.ps1 artifacts/
       - uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
