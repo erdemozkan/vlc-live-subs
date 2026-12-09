@@ -1,24 +1,64 @@
 # vlc-live-subs
 
-Cross-platform, 100% offline **Rust Delay-Proxy + VLC Lua Extension** that generates live, frame-synced, **multi-track multilingual subtitles** using open-source AI models and injects them natively into VLC's **Subtitles → Sub Track** menu — **zero video re-encoding, zero virtual audio cables, zero OS permission prompts**.
+Cross-platform, 100% offline **VLC Live AI Subtitles Extension & On-Demand Rust Engine** (`macOS`, `Windows`, `Linux`) that generates live, frame-synced, **multi-track multilingual subtitles** using open-source AI models and injects them natively into VLC's **Subtitles → Sub Track** menu — **zero video re-encoding, zero Terminal windows after install, zero virtual audio cables, zero OS permission prompts**.
 
 <p align="center">
   <img src="assets/demo.gif" alt="vlc-live-subs live multi-track VLC demo" width="640" />
 </p>
+
+---
+
+## 1-Click Install (macOS, Windows & Linux)
+
+Install once, then use **directly inside VLC** forever — no Terminal or background console windows required:
+
+- **macOS (11 Big Sur → 15 Sequoia+, Apple Silicon & Intel):**
+  - Open **`vlc-live-subs-macos-arm64.dmg`** (or `x86_64.dmg`) from Releases and double-click **`Install VLC Live Subtitles.app`**, **or** run:
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/OWNER/vlc-live-subs/main/packaging/install.sh | sh
+    ```
+- **Windows (Windows 10 & Windows 11, 64-bit — Zero Admin Required):**
+  - Run **`vlc-live-subs-windows-x86_64-setup.exe`** from Releases, **or** run in PowerShell:
+    ```powershell
+    irm https://raw.githubusercontent.com/OWNER/vlc-live-subs/main/packaging/install.ps1 | iex
+    ```
+- **Linux (Ubuntu, Debian, Fedora, Arch, Mint — Native, Snap & Flatpak VLC):**
+  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.0.0_amd64.deb`), **or** install per-user on any distro:
+    ```bash
+    curl -fsSL https://raw.githubusercontent.com/OWNER/vlc-live-subs/main/packaging/install.sh | sh
+    ```
+
+### How to Use Inside VLC
+
+1. Open (or restart) **VLC Media Player** and play any live stream or video.
+2. Open the extension from VLC's menu bar:
+   - **macOS:** `VLC → Extensions → Live AI Subtitles`
+   - **Windows & Linux:** `View → Live AI Subtitles`
+3. Pick your subtitle tracks (e.g. `orig,en,tr,es`) and translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
+4. Switch languages anytime from VLC's native **Subtitles → Sub Track** menu.
+
+> **Zero Idle Footprint (`--service` mode):** Installing registers a tiny per-user login helper (`LaunchAgent` on macOS, windowless `HKCU\...\Run` launcher on Windows, `systemd --user` / XDG Autostart on Linux) that idles at **~11 MB RAM, 0% CPU, and 0 MB GPU**. AI models load on demand only when VLC starts a subtitled stream, automatically switch Whisper between GPU and CPU to maintain Single-GPU-Owner safety, and **unload back to ~11 MB RAM** 3 minutes after playback ends. If `ffmpeg` is not installed on the machine, the installer automatically downloads a standalone static `ffmpeg` binary.
+
+### Clean Uninstall
+
+- **macOS / Linux:** Run `vlc-live-subs --uninstall` (or double-click `Uninstall VLC Live Subtitles.command` in the `.dmg`).
+- **Windows:** Uninstall **VLC Live AI Subtitles** from *Settings → Installed Apps*, or run `vlc-live-subs.exe --uninstall`.
+
+---
 
 ## Why `vlc-live-subs`?
 
 - **Native VLC Multi-Track Subtitles (`fMP4` + `tx3g`):** Injects multiple live subtitle tracks (e.g. `Original`, `English`, `Turkish`, `Spanish`, `German`) directly into VLC's **Subtitles → Sub Track** menu with `800 ms` heartbeat slicing and `1,000 ms` silence keepalives for `< 1 s` track switching.
 - **0 ms Perceived Lip-Sync:** Holds untouched stream-copied video + audio in a configurable `delay_ms` ring buffer (`10 s` auto-prime for 6-second HLS streams, `<= 2.5 Mbps` smooth variant selector) while running ASR + translation in parallel so subtitles appear on the exact frame the speaker talks.
 - **Sentence-Complete Translation (SOV-Friendly):** Groups speech with **Silero VAD**, merges cut-off clauses across Whisper's fake trailing periods, and translates complete sentences so verb-final languages like **Turkish, German, and Japanese** read naturally instead of word-for-word fragments.
-- **Two Offline Translation Tiers:**
-  - **Tier A (`--translator nllb`, default):** Fast CPU **NLLB-200-distilled-600M (INT8)** via `ct2rs` (~600 MB RAM, 200 languages, ~450 ms/sentence).
-  - **Tier B (`--translator llm`, `--llm-model translategemma-4b`):** Pure-Rust native **`wgpu`** quantized GGUF LLM engine (Metal on macOS, Vulkan on Linux, DX12/Vulkan on Windows) featuring:
-    1. **CPU-side quantized `token_embd` lookup** (`< 0.01 ms/tok`) — never dequantizes the 262k vocab table into F32 on GPU (**~53% less wired GPU RAM**: `2.55 GiB` vs `5.5 GiB` on 4B Gemma models).
+- **Two Offline Translation Tiers (Selectable Directly in VLC):**
+  - **Tier A (`NLLB-200-distilled-600M INT8`):** Fast CPU engine via `ct2rs` (~600 MB RAM, 200 languages, ~450 ms/sentence).
+  - **Tier B (`TranslateGemma-4B` via Native `wgpu`):** Pure-Rust quantized GGUF LLM engine (Metal on macOS, Vulkan on Linux, DX12/Vulkan on Windows) featuring:
+    1. **CPU-side quantized `token_embd` lookup** (`< 0.01 ms/tok`) — never dequantizes the 262k vocab table into F32 on GPU (**~53% less wired GPU RAM**: `2.42 GiB` vs `5.5 GiB` on 4B Gemma models).
     2. **Pre-allocated F16 KV cache + system-prompt KV prefix reuse + `LAST_ONLY` final-layer prefill** (**~68% faster prefill** on every subtitle cue).
     3. **Exact GGUF-header memory fit guard + 16 MiB paced sliced uploads** — verifies live RAM headroom before allocating a single GPU buffer.
     4. **1-Pass, Zero-Alloc Decode** — hardware `subgroupShuffleXor` WGSL kernels (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`), 64×32 register-tiled batched prefill, dynamic-offset bind groups, and 4-byte GPU argmax readback.
-- **Single-GPU-Owner Hardware Safety:** When `--translator llm` is active, Whisper automatically runs on CPU (`4` P-core threads) so two GPU frameworks never fight for unified memory.
+- **Dynamic Single-GPU-Owner Hardware Safety:** When an LLM stream starts, the service automatically moves Whisper to 4 P-core CPU threads so two GPU frameworks never compete for unified/VRAM memory.
 
 ---
 
@@ -26,64 +66,56 @@ Cross-platform, 100% offline **Rust Delay-Proxy + VLC Lua Extension** that gener
 
 | Engine / Model | Wired GPU RAM | Prefill (Warmed KV Reuse) | Decode Speed | Typical Cue Latency | Idiom Quality (`"Made in Germany."` / `"threw in the towel"`) |
 | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Idle Background Service (`--service`)** | **`0 MiB`** (~11 MB RSS) | — | — | — | Models unloaded until VLC requests a stream |
 | **Tier A:** `NLLB-200-600M` (INT8 CPU) | `0 MiB` (~600 MB CPU) | — | — | **`~350–550 ms`** | Literal (*"Almanya'da yapılmış."* / *"havluyu atmış"*) |
 | **Tier B:** `TranslateGemma-4B` (`Q4_K_M`, `wgpu` Metal) | **`2,419 MiB`** (`2368` weights + `51` KV) | **`~625 ms`** (`78` prompt toks reused) | **`18.5–20.3 tok/s`** | **`~1.1–1.7 s`** | Idiomatic (**"Almanya'da üretilmiştir."** / **"sonunda pes etti"**) |
 
 ---
 
-## Quick Start
+## Build from Source & Package Installers
 
-### 1. Prerequisites & Build
+### 1. Build & One-Command Local Install
 
-Requires Rust (`1.80+`) and `ffmpeg` in your `PATH` (`brew install ffmpeg` on macOS). All AI models auto-download and cache on first use.
+Requires Rust (`1.85+`). All AI models (and `ffmpeg` if missing) auto-download and cache on demand.
 
 ```bash
 cargo build --release
+./target/release/vlc-live-subs --install
 ```
 
-### 2. Start the Companion Proxy
+### 2. Build Publishable OS Installers
 
-**Option A — Fast & Lightweight CPU Mode (`NLLB-200 INT8`, default):**
-```bash
-./target/release/vlc-live-subs \
-  --translator nllb \
-  --model small \
-  --langs orig,en,tr,es \
-  --delay-ms 7000
-```
-
-**Option B — Idiomatic Context-Aware GPU LLM Mode (`TranslateGemma-4B` via `wgpu`):**
-```bash
-./target/release/vlc-live-subs \
-  --translator llm \
-  --llm-model translategemma-4b \
-  --model small \
-  --langs orig,tr \
-  --delay-ms 7000
-```
-
-### 3. Watch in VLC
-
-- **One-Click VLC Extension (Recommended):**
+- **macOS `.dmg` (`Install VLC Live Subtitles.app` + Uninstaller):**
   ```bash
-  ./target/release/vlc-live-subs --install-vlc-lua
+  ./packaging/macos/build-dmg.sh
+  # Outputs: dist/vlc-live-subs-macos-arm64.dmg
   ```
-  Restart VLC, play any stream, and click:
-  - **macOS:** `VLC → Extensions → Live AI Subtitles (Rust Proxy)`
-  - **Windows / Linux:** `View → Live AI Subtitles (Rust Proxy)`
+- **Linux `.deb` (`dpkg` / `apt` package):**
+  ```bash
+  ./packaging/linux/build-deb.sh
+  # Outputs: dist/vlc-live-subs_1.0.0_amd64.deb
+  ```
+- **Windows `.exe` Setup Wizard (Inno Setup 6):**
+  ```powershell
+  cargo build --release
+  iscc packaging\windows\vlc-live-subs.iss
+  # Outputs: dist\vlc-live-subs-windows-x86_64-setup.exe
+  ```
+- **GitHub Releases CI (`.github/workflows/release.yml`):** Pushing any `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically builds and publishes macOS (`arm64` & `x86_64` `.dmg`), Windows (`x86_64` `.exe` + `.zip`), and Linux (`x86_64` `.deb` + `.tar.gz`) release installers.
 
-- **Direct Network URL (`Cmd+N` / `Ctrl+N` in VLC):**
-  - Built-in test pattern: `http://127.0.0.1:8787/test.mp4`
-  - Any live HLS / HTTP stream:
-    ```text
-    http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%2Fhls%2Flive%2F2015525%2Fdwstream102%2Findex.m3u8&langs=orig,tr&src_lang=en&delay_ms=7000
-    ```
-  - Switch languages anytime under **Subtitles → Sub Track**.
-
-### 4. Run the Built-In Translation Benchmark
+### 3. Manual CLI & Benchmark Usage (Optional)
 
 ```bash
+# Run foreground server directly (without installing the login service):
+./target/release/vlc-live-subs --translator llm --llm-model translategemma-4b --model small --langs orig,tr --delay-ms 7000
+
+# Run the built-in NLLB vs LLM quality & speed benchmark:
 ./target/release/vlc-live-subs --benchmark --llm-model translategemma-4b
+```
+
+Direct VLC Network URL (`Cmd+N` / `Ctrl+N`):
+```text
+http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%2Fhls%2Flive%2F2015525%2Fdwstream102%2Findex.m3u8&langs=orig,tr&src_lang=en&translator=llm&llm_model=translategemma-4b&delay_ms=7000
 ```
 
 ---
@@ -92,16 +124,19 @@ cargo build --release
 
 | File | Purpose |
 | :--- | :--- |
-| [`src/main.rs`](src/main.rs) | CLI, Axum HTTP server (`127.0.0.1:8787`), safety guards, `--benchmark`, `--install-vlc-lua` |
+| [`src/main.rs`](src/main.rs) | CLI, `--service` on-demand lifecycle & 180s idle auto-unloader, dynamic GPU/CPU ASR switching, HTTP routes |
+| [`src/installer.rs`](src/installer.rs) | Cross-platform `--install` / `--uninstall` (macOS LaunchAgent, Windows `HKCU\...\Run` + hidden VBS, Linux `systemd --user` + Flatpak/Snap VLC) & auto-`ffmpeg` downloader |
+| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.0.0`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
 | [`src/pipeline.rs`](src/pipeline.rs) | Dual-output `ffmpeg` stream-copy + 16 kHz PCM tee, `<= 2.5 Mbps` HLS resolver, 10 s HLS pacer |
 | [`src/fmp4.rs`](src/fmp4.rs) | Pure-Rust fMP4 `moov` rewriter + multi-track `tx3g` subtitle fragment injector |
 | [`src/ebml.rs`](src/ebml.rs) | Pure-Rust Matroska/EBML subtitle injector (`/stream.mkv`, `/test.mkv`) |
 | [`src/vad.rs`](src/vad.rs) | Streaming Silero VAD with natural-pause & inter-word dip segmentation |
 | [`src/sentence.rs`](src/sentence.rs) | Sentence-complete accumulator, dangling-period merger, repeat-loop dedup |
 | [`src/transcriber.rs`](src/transcriber.rs) | In-process `whisper-rs` ASR (4 P-core CPU cap in LLM mode) + `--demo` mode |
-| [`src/translator.rs`](src/translator.rs) | Tier A NLLB-200 INT8 any-to-any translator (`ct2rs`) |
+| [`src/translator.rs`](src/translator.rs) | Tier A NLLB-200 INT8 any-to-any translator (`ct2rs`) with idle unload |
 | [`src/gguf.rs`](src/gguf.rs) | Pure-Rust GGUF parser, exact `estimate_fit()`, CPU single-row quantized embedding lookup |
 | [`src/wgsl_kernels.rs`](src/wgsl_kernels.rs) | Verified quantized matvec (`Q4_0`..`Q6_K`, `F16`), 64×32 batched prefill, F16 GQA attention, GPU argmax |
 | [`src/wgpu_llm.rs`](src/wgpu_llm.rs) | Native 1-pass zero-alloc `wgpu` LLM runtime with F16 KV prefix reuse & 16 MiB sliced uploads |
-| [`src/llm_translator.rs`](src/llm_translator.rs) | Context-aware subtitle prompt builder, RAM headroom guard, multi-track parser |
-| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension |
+| [`src/llm_translator.rs`](src/llm_translator.rs) | Context-aware subtitle prompt builder, RAM headroom guard, hot model switching & idle unload |
+| [`packaging/`](packaging/) | Native macOS `.dmg`, Windows Inno Setup `.iss`, Linux `.deb`, and `install.sh` / `install.ps1` one-liners |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml) | Multi-OS GitHub Actions release pipeline |

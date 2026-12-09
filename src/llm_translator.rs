@@ -1,9 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use tokenizers::Tokenizer;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::languages::{display_name, find_language};
 use crate::models::{LlmModelFiles, ensure_llm_model_ready};
@@ -235,42 +236,77 @@ impl SubtitleTranslator for WgpuLlmTranslator {
     }
 }
 
-/// Lazy loader that downloads & initializes `WgpuLlmTranslator` once on demand,
-/// enforcing PWL's exact GGUF-header memory fit check before allocating GPU buffers.
+/// Lazy loader that downloads & initializes `WgpuLlmTranslator` on demand (supporting per-stream
+/// model selection from VLC's Extension dialog and automatic GPU RAM unload when idle).
 pub struct LazyLlmTranslator {
-    model_spec: String,
+    default_model_spec: String,
     allow_high_memory: bool,
-    cell: OnceCell<Arc<WgpuLlmTranslator>>,
+    slot: AsyncMutex<Option<(String, Arc<WgpuLlmTranslator>)>>,
+    loaded: AtomicBool,
 }
 
 impl LazyLlmTranslator {
     pub fn new(model_spec: String, allow_high_memory: bool) -> Self {
         Self {
-            model_spec,
+            default_model_spec: model_spec,
             allow_high_memory,
-            cell: OnceCell::new(),
+            slot: AsyncMutex::new(None),
+            loaded: AtomicBool::new(false),
         }
     }
 
     pub async fn get_or_load(&self) -> Result<Arc<WgpuLlmTranslator>> {
+        self.get_or_load_model(None).await
+    }
+
+    pub async fn get_or_load_model(
+        &self,
+        model_override: Option<&str>,
+    ) -> Result<Arc<WgpuLlmTranslator>> {
+        let requested = model_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_model_spec)
+            .to_ascii_lowercase();
+        let mut guard = self.slot.lock().await;
+        if let Some((ref cur_spec, ref existing)) = *guard {
+            if *cur_spec == requested {
+                return Ok(Arc::clone(existing));
+            }
+            tracing::info!(
+                from = %cur_spec,
+                to = %requested,
+                "unloading previous wgpu LLM before switching model"
+            );
+            *guard = None;
+            self.loaded.store(false, Ordering::Release);
+        }
+
         let allow_high_mem = self.allow_high_memory;
-        let translator = self
-            .cell
-            .get_or_try_init(|| async {
-                let files = ensure_llm_model_ready(&self.model_spec).await?;
-                let loaded = tokio::task::spawn_blocking(move || {
-                    WgpuLlmTranslator::load(&files, allow_high_mem)
-                })
-                .await
-                .context("LLM loader task panicked")??;
-                Ok::<Arc<WgpuLlmTranslator>, anyhow::Error>(Arc::new(loaded))
-            })
-            .await?;
-        Ok(Arc::clone(translator))
+        let files = ensure_llm_model_ready(&requested).await?;
+        let loaded = tokio::task::spawn_blocking(move || {
+            WgpuLlmTranslator::load(&files, allow_high_mem)
+        })
+        .await
+        .context("LLM loader task panicked")??;
+        let arc = Arc::new(loaded);
+        *guard = Some((requested, Arc::clone(&arc)));
+        self.loaded.store(true, Ordering::Release);
+        Ok(arc)
+    }
+
+    pub async fn unload(&self) -> bool {
+        let mut guard = self.slot.lock().await;
+        let was_loaded = guard.take().is_some();
+        self.loaded.store(false, Ordering::Release);
+        if was_loaded {
+            tracing::info!("unloaded idle wgpu LLM translator (freed GPU & host RAM)");
+        }
+        was_loaded
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.cell.initialized()
+        self.loaded.load(Ordering::Acquire)
     }
 }
 

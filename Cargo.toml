@@ -1,8 +1,8 @@
 [package]
 name = "vlc-live-subs"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
-description = "Cross-platform Rust delay-proxy for VLC that injects live multilingual Whisper + NLLB-200 subtitles into fMP4/MKV streams"
+description = "Cross-platform VLC AI Live Subtitles extension & on-demand delay-proxy (Whisper + TranslateGemma-4B wgpu / NLLB-200)"
 
 [features]
 default = []

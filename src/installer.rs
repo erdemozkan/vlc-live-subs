@@ -1,0 +1,883 @@
+//! Cross-platform, zero-admin installer, uninstaller, and automatic `ffmpeg` provisioner
+//! for macOS (11 Big Sur → 15 Sequoia+), Windows (10 & 11), and Linux (systemd & XDG desktop,
+//! including native, Snap, and Flatpak VLC installations).
+//!
+//! Running `vlc-live-subs --install` once:
+//! 1. Copies `vlc-live-subs` into the user's application bin folder.
+//! 2. Locates `ffmpeg` or automatically downloads a standalone static `ffmpeg` binary.
+//! 3. Installs `live_subs.lua` into all user VLC extension folders on the system.
+//! 4. Registers and starts `vlc-live-subs --service` as an on-demand login background service
+//!    (~5 MB idle RAM, 0% CPU, 0 MB GPU — loads AI models only when VLC requests a stream and
+//!    automatically unloads them after playback ends).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures::StreamExt;
+use tokio::io::AsyncWriteExt;
+
+/// Per-user application directory holding `bin/vlc-live-subs` and standalone `bin/ffmpeg`.
+pub fn app_home_dir() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        return Ok(PathBuf::from(home).join("Library/Application Support/vlc-live-subs"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return Ok(PathBuf::from(local).join("vlc-live-subs"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Ok(PathBuf::from(appdata).join("vlc-live-subs"));
+        }
+        bail!("neither LOCALAPPDATA nor APPDATA is set");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            return Ok(PathBuf::from(xdg).join("vlc-live-subs"));
+        }
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        Ok(PathBuf::from(home).join(".local/share/vlc-live-subs"))
+    }
+}
+
+pub fn app_bin_dir() -> Result<PathBuf> {
+    Ok(app_home_dir()?.join("bin"))
+}
+
+pub fn installed_exe_path() -> Result<PathBuf> {
+    let name = if cfg!(windows) {
+        "vlc-live-subs.exe"
+    } else {
+        "vlc-live-subs"
+    };
+    Ok(app_bin_dir()?.join(name))
+}
+
+/// All VLC Lua extension folders applicable to the current user (covers standard VLC,
+/// macOS VLC.app, Windows VLC, Linux native packages, Snap VLC, and Flatpak VLC).
+pub fn vlc_lua_extension_dirs() -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(
+                PathBuf::from(home)
+                    .join("Library/Application Support/org.videolan.vlc/lua/extensions"),
+            );
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("vlc").join("lua").join("extensions"));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".local/share/vlc/lua/extensions"));
+            let flatpak_root = home_path.join(".var/app/org.videolan.VLC");
+            if flatpak_root.exists() {
+                dirs.push(flatpak_root.join("data/vlc/lua/extensions"));
+            }
+            let snap_current = home_path.join("snap/vlc/current");
+            if snap_current.exists() {
+                dirs.push(snap_current.join(".local/share/vlc/lua/extensions"));
+            }
+        }
+    }
+    if dirs.is_empty() {
+        bail!("could not determine user home/config directory for VLC");
+    }
+    Ok(dirs)
+}
+
+/// Install ONLY the VLC Lua extension file into all detected user VLC directories.
+pub fn install_vlc_lua_only(lua_source: &str) -> Result<Vec<PathBuf>> {
+    let targets = vlc_lua_extension_dirs()?;
+    let mut written = Vec::with_capacity(targets.len());
+    for dir in targets {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+        let dest = dir.join("live_subs.lua");
+        std::fs::write(&dest, lua_source)
+            .with_context(|| format!("failed to write {}", dest.display()))?;
+        written.push(dest);
+    }
+    Ok(written)
+}
+
+/// Probe whether a given `ffmpeg` binary path actually runs (`ffmpeg -version`).
+fn ffmpeg_works(candidate: &Path) -> bool {
+    Command::new(candidate)
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Locate an existing working `ffmpeg` across `requested`, `PATH`, our app `bin/` folder,
+/// and standard macOS / Windows / Linux package manager locations, always returning an
+/// **absolute path** whenever possible so background daemons (`launchd`, `systemd --user`,
+/// Windows `Run` registry) never fail due to a stripped login `PATH`.
+pub fn find_existing_ffmpeg(requested: &str) -> Option<String> {
+    let req_path = Path::new(requested);
+    if (req_path.is_absolute() || req_path.components().count() > 1) && ffmpeg_works(req_path) {
+        let abs = std::fs::canonicalize(req_path).unwrap_or_else(|_| req_path.to_path_buf());
+        return Some(abs.to_string_lossy().into_owned());
+    }
+
+    let bin_names: &[&str] = if cfg!(windows) {
+        &["ffmpeg.exe", "ffmpeg"]
+    } else {
+        &["ffmpeg"]
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // 1. Search every directory in current `PATH` so bare `"ffmpeg"` resolves to its full path.
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if req_path.components().count() == 1 && requested != "ffmpeg" && requested != "ffmpeg.exe" {
+                candidates.push(dir.join(requested));
+            }
+            for name in bin_names {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+
+    // 2. Check our own per-user `vlc-live-subs/bin` folder.
+    if let Ok(bin_dir) = app_bin_dir() {
+        candidates.push(bin_dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+        candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        candidates.push(PathBuf::from("/opt/local/bin/ffmpeg"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        if let Some(prog) = std::env::var_os("ProgramData") {
+            candidates.push(PathBuf::from(prog).join("chocolatey").join("bin").join("ffmpeg.exe"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            candidates.push(PathBuf::from(home).join("scoop").join("shims").join("ffmpeg.exe"));
+        }
+        candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        candidates.push(PathBuf::from("/usr/bin/ffmpeg"));
+        candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+        candidates.push(PathBuf::from("/snap/bin/ffmpeg"));
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(PathBuf::from(home).join(".local/bin/ffmpeg"));
+        }
+    }
+
+    for cand in candidates {
+        if cand.exists() && ffmpeg_works(&cand) {
+            let abs = std::fs::canonicalize(&cand).unwrap_or(cand);
+            return Some(abs.to_string_lossy().into_owned());
+        }
+    }
+
+    // Final fallback if `Command::new(requested)` works via OS shell lookup.
+    if ffmpeg_works(req_path) {
+        return Some(requested.to_string());
+    }
+    None
+}
+
+/// Resolve `ffmpeg`, or automatically download a standalone static `ffmpeg` binary into
+/// the user's `vlc-live-subs/bin` folder so non-technical users need zero extra installs.
+pub async fn ensure_ffmpeg_ready(requested: &str) -> Result<String> {
+    if let Some(found) = find_existing_ffmpeg(requested) {
+        return Ok(found);
+    }
+
+    let bin_dir = app_bin_dir()?;
+    tokio::fs::create_dir_all(&bin_dir).await?;
+    let target_bin = bin_dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+
+    let (url, archive_name) = static_ffmpeg_download_spec()?;
+    let archive_path = bin_dir.join(archive_name);
+
+    tracing::info!(
+        url = %url,
+        dest = %target_bin.display(),
+        "ffmpeg not found on system; downloading standalone static ffmpeg..."
+    );
+    println!("Downloading standalone ffmpeg ({url})...");
+    download_file(url, &archive_path).await?;
+
+    extract_ffmpeg_archive(&archive_path, &bin_dir, &target_bin)?;
+    let _ = tokio::fs::remove_file(&archive_path).await;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&target_bin)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&target_bin, perms)?;
+    }
+
+    if !ffmpeg_works(&target_bin) {
+        bail!(
+            "downloaded ffmpeg at {} failed `-version` verification",
+            target_bin.display()
+        );
+    }
+    println!("Standalone ffmpeg installed to: {}", target_bin.display());
+    Ok(target_bin.to_string_lossy().into_owned())
+}
+
+fn static_ffmpeg_download_spec() -> Result<(&'static str, &'static str)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        return Ok((
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip",
+            "ffmpeg-download.zip",
+        ));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        return Ok((
+            "https://evermeet.cx/ffmpeg/getrelease/zip",
+            "ffmpeg-download.zip",
+        ));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Ok((
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "ffmpeg-download.zip",
+        ));
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        return Ok((
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-winarm64-gpl.zip",
+            "ffmpeg-download.zip",
+        ));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        return Ok((
+            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
+            "ffmpeg-download.tar.xz",
+        ));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return Ok((
+            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz",
+            "ffmpeg-download.tar.xz",
+        ));
+    }
+    #[allow(unreachable_code)]
+    {
+        bail!(
+            "automatic ffmpeg download is not configured for {}/{}; please install ffmpeg via your package manager",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    }
+}
+
+fn extract_ffmpeg_archive(archive: &Path, bin_dir: &Path, target_bin: &Path) -> Result<()> {
+    let staging = bin_dir.join("_ffmpeg_extract");
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+
+    let archive_name = archive
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+
+    let status = if archive_name.ends_with(".tar.xz") {
+        Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&staging)
+            .status()
+            .context("failed to run `tar -xf` to extract ffmpeg")?
+    } else if cfg!(target_os = "macos") {
+        Command::new("ditto")
+            .arg("-x")
+            .arg("-k")
+            .arg(archive)
+            .arg(&staging)
+            .status()
+            .context("failed to run `ditto` to extract ffmpeg.zip")?
+    } else if cfg!(windows) {
+        // `tar.exe -xf` ships built-in on all Windows 10 (1803+) & Windows 11 builds.
+        Command::new("tar.exe")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&staging)
+            .status()
+            .context("failed to run `tar.exe -xf` to extract ffmpeg.zip")?
+    } else {
+        Command::new("unzip")
+            .arg("-q")
+            .arg("-o")
+            .arg(archive)
+            .arg("-d")
+            .arg(&staging)
+            .status()
+            .context("failed to run `unzip` to extract ffmpeg.zip")?
+    };
+
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!("archive extraction failed for {}", archive.display());
+    }
+
+    let wanted = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let found = find_file_recursive(&staging, wanted)
+        .with_context(|| format!("could not locate `{wanted}` inside downloaded archive"))?;
+    std::fs::copy(&found, target_bin)?;
+    let _ = std::fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+fn find_file_recursive(dir: &Path, wanted_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.file_name().and_then(|s| s.to_str()) == Some(wanted_name) {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(sub) = find_file_recursive(&path, wanted_name) {
+                return Some(sub);
+            }
+        }
+    }
+    None
+}
+
+async fn download_file(url: &str, dest: &Path) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .user_agent("vlc-live-subs/1.0")
+        .connect_timeout(Duration::from_secs(20))
+        .build()?;
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let tmp = dest.with_extension("part");
+    let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        file.write_all(&bytes).await?;
+    }
+    file.flush().await?;
+    drop(file);
+    tokio::fs::rename(&tmp, dest).await?;
+    Ok(())
+}
+
+/// Full 1-command installation across macOS, Windows, and Linux:
+/// installs the binary, ensures `ffmpeg`, installs the VLC Lua extension, registers & starts
+/// the zero-RAM on-demand login background service, and verifies `/health`.
+pub async fn run_full_install(lua_source: &str, port: u16) -> Result<()> {
+    println!("=== Installing VLC Live AI Subtitles ===");
+
+    // 1. Copy binary to user application bin dir.
+    let current_exe = std::env::current_exe().context("failed to determine current executable")?;
+    let target_exe = installed_exe_path()?;
+    if let Some(parent) = target_exe.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // Stop any running background service before overwriting the binary (required on Windows!).
+    let _ = stop_background_service();
+
+    if current_exe.canonicalize().ok() != target_exe.canonicalize().ok() {
+        std::fs::copy(&current_exe, &target_exe).with_context(|| {
+            format!(
+                "failed to copy {} -> {}",
+                current_exe.display(),
+                target_exe.display()
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&target_exe)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&target_exe, perms)?;
+    }
+    println!("[1/4] Installed engine binary: {}", target_exe.display());
+
+    // 2. Ensure `ffmpeg` is available (detects system ffmpeg or auto-downloads static binary).
+    let ffmpeg_path = ensure_ffmpeg_ready("ffmpeg").await?;
+    println!("[2/4] Verified ffmpeg: {ffmpeg_path}");
+
+    // 3. Install VLC Lua extension into all user VLC folders.
+    let lua_paths = install_vlc_lua_only(lua_source)?;
+    for p in &lua_paths {
+        println!("[3/4] Installed VLC Extension: {}", p.display());
+    }
+
+    // 4. Register & start the zero-RAM on-demand background service (`--service`).
+    register_and_start_service(&target_exe, &ffmpeg_path, port)?;
+    println!("[4/4] Registered & started on-demand background service (port {port})");
+
+    // Verify `/health` responds cleanly.
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let mut healthy = false;
+    for _ in 0..25 {
+        if let Ok(r) = client.get(&health_url).send().await {
+            if r.status().is_success() {
+                healthy = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    if healthy {
+        println!("\nSUCCESS! VLC Live AI Subtitles is ready (using ~5 MB idle RAM, 0 MB GPU).");
+    } else {
+        println!(
+            "\nInstalled! (Background service is starting on {health_url}; if needed, log out/in once.)"
+        );
+    }
+    println!("How to use:");
+    println!("  1. Open (or restart) VLC Media Player and play any stream or video.");
+    #[cfg(target_os = "macos")]
+    println!("  2. Click: VLC -> Extensions -> Live AI Subtitles");
+    #[cfg(not(target_os = "macos"))]
+    println!("  2. Click: View -> Live AI Subtitles");
+    println!("  3. Choose your languages & engine (Fast NLLB or Idiomatic TranslateGemma-4B) and click Start!");
+    Ok(())
+}
+
+/// Cleanly stop the background service, unregister login startup, and remove installed files.
+pub fn run_full_uninstall() -> Result<()> {
+    println!("=== Uninstalling VLC Live AI Subtitles ===");
+    let _ = stop_and_remove_service();
+
+    if let Ok(dirs) = vlc_lua_extension_dirs() {
+        for dir in dirs {
+            let lua = dir.join("live_subs.lua");
+            if lua.exists() {
+                let _ = std::fs::remove_file(&lua);
+                println!("Removed VLC extension: {}", lua.display());
+            }
+        }
+    }
+
+    if let Ok(exe) = installed_exe_path() {
+        if exe.exists() {
+            // On Windows a running exe cannot delete itself; ignore if self-invoked from target.
+            let _ = std::fs::remove_file(&exe);
+            println!("Removed engine binary: {}", exe.display());
+        }
+    }
+
+    println!("Uninstalled cleanly. (Cached AI models in your OS cache folder were kept; delete the `vlc-live-subs` cache folder if you also want to reclaim model disk space.)");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_PLIST_LABEL: &str = "com.vlclivesubs.agent";
+
+#[cfg(target_os = "macos")]
+fn macos_plist_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home)
+        .join("Library/LaunchAgents")
+        .join(format!("{MACOS_PLIST_LABEL}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_uid() -> String {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "501".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Result<()> {
+    let plist_path = macos_plist_path()?;
+    if let Some(parent) = plist_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let log_dir = PathBuf::from(&home).join("Library/Logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("vlc-live-subs.log");
+
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>--service</string>
+        <string>--port</string>
+        <string>{port}</string>
+        <string>--ffmpeg</string>
+        <string>{ffmpeg}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = MACOS_PLIST_LABEL,
+        exe = xml_escape(&exe.to_string_lossy()),
+        port = port,
+        ffmpeg = xml_escape(ffmpeg_path),
+        log = xml_escape(&log_path.to_string_lossy()),
+    );
+    std::fs::write(&plist_path, plist)?;
+
+    let uid = macos_uid();
+    let domain = format!("gui/{uid}");
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("{domain}/{MACOS_PLIST_LABEL}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let boot = Command::new("launchctl")
+        .args(["bootstrap", &domain])
+        .arg(&plist_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    if !boot.map(|s| s.success()).unwrap_or(false) {
+        // Fallback for older macOS releases (macOS 10.14 - 11).
+        let _ = Command::new("launchctl")
+            .arg("unload")
+            .arg(&plist_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Command::new("launchctl")
+            .args(["load", "-w"])
+            .arg(&plist_path)
+            .status()
+            .context("failed to load macOS LaunchAgent via launchctl")?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stop_background_service() -> Result<()> {
+    let uid = macos_uid();
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/{MACOS_PLIST_LABEL}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Ok(plist_path) = macos_plist_path() {
+        if plist_path.exists() {
+            let _ = Command::new("launchctl")
+                .arg("unload")
+                .arg(&plist_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stop_and_remove_service() -> Result<()> {
+    let _ = stop_background_service();
+    if let Ok(plist_path) = macos_plist_path() {
+        if plist_path.exists() {
+            let _ = std::fs::remove_file(&plist_path);
+            println!("Removed LaunchAgent: {}", plist_path.display());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(target_os = "windows")]
+fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Result<()> {
+    let bin_dir = app_bin_dir()?;
+    std::fs::create_dir_all(&bin_dir)?;
+    let vbs_path = bin_dir.join("vlc-live-subs-hidden.vbs");
+    // WindowStyle = 0 launches `vlc-live-subs.exe --service` completely hidden (no console flash)
+    // across all Windows 10 and Windows 11 editions without needing administrator privileges.
+    let cmd_str = format!(
+        "\"\"{}\"\" --service --port {} --ffmpeg \"\"{}\"\"",
+        exe.display(),
+        port,
+        ffmpeg_path
+    );
+    let vbs = format!(
+        "Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"{cmd_str}\", 0, False\r\n"
+    );
+    std::fs::write(&vbs_path, vbs)?;
+
+    let run_val = format!("wscript.exe //B //Nologo \"{}\"", vbs_path.display());
+    let status = Command::new("reg.exe")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "VLCLiveSubs",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &run_val,
+            "/f",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("failed to register Windows startup entry via reg.exe")?;
+    if !status.success() {
+        bail!("reg.exe failed to register HKCU Run entry");
+    }
+
+    Command::new("wscript.exe")
+        .arg("//B")
+        .arg("//Nologo")
+        .arg(&vbs_path)
+        .spawn()
+        .context("failed to start background service via wscript.exe")?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn stop_background_service() -> Result<()> {
+    let _ = Command::new("taskkill.exe")
+        .args(["/F", "/IM", "vlc-live-subs.exe"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn stop_and_remove_service() -> Result<()> {
+    let _ = Command::new("reg.exe")
+        .args([
+            "delete",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "VLCLiveSubs",
+            "/f",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Ok(bin_dir) = app_bin_dir() {
+        let _ = std::fs::remove_file(bin_dir.join("vlc-live-subs-hidden.vbs"));
+    }
+    let _ = stop_background_service();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Result<()> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    let home_path = PathBuf::from(&home);
+
+    // Also create `~/.local/bin/vlc-live-subs` convenience symlink if `~/.local/bin` exists or can be created.
+    let local_bin = home_path.join(".local/bin");
+    if std::fs::create_dir_all(&local_bin).is_ok() {
+        let link = local_bin.join("vlc-live-subs");
+        let _ = std::fs::remove_file(&link);
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(exe, &link);
+    }
+
+    // 1. systemd --user unit (standard across Ubuntu, Debian, Fedora, Arch, Mint, openSUSE).
+    let systemd_dir = home_path.join(".config/systemd/user");
+    std::fs::create_dir_all(&systemd_dir)?;
+    let unit_path = systemd_dir.join("vlc-live-subs.service");
+    let unit = format!(
+        "[Unit]\n\
+         Description=VLC Live AI Subtitles On-Demand Proxy\n\
+         After=network.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart=\"{exe}\" --service --port {port} --ffmpeg \"{ffmpeg}\"\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\n\
+         [Install]\n\
+         WantedBy=default.target\n",
+        exe = exe.display(),
+        port = port,
+        ffmpeg = ffmpeg_path
+    );
+    std::fs::write(&unit_path, unit)?;
+
+    let systemd_ok = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        && Command::new("systemctl")
+            .args(["--user", "enable", "--now", "vlc-live-subs.service"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if !systemd_ok {
+        // 2. Fallback for non-systemd Linux desktops / WSL (XDG Autostart + immediate detached spawn).
+        let autostart_dir = home_path.join(".config/autostart");
+        std::fs::create_dir_all(&autostart_dir)?;
+        let desktop_path = autostart_dir.join("vlc-live-subs.desktop");
+        let desktop = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=VLC Live AI Subtitles\n\
+             Exec=\"{exe}\" --service --port {port} --ffmpeg \"{ffmpeg}\"\n\
+             Terminal=false\n\
+             X-GNOME-Autostart-enabled=true\n",
+            exe = exe.display(),
+            port = port,
+            ffmpeg = ffmpeg_path
+        );
+        std::fs::write(desktop_path, desktop)?;
+
+        Command::new(exe)
+            .args(["--service", "--port", &port.to_string(), "--ffmpeg", ffmpeg_path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn background vlc-live-subs service")?;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn stop_background_service() -> Result<()> {
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "vlc-live-subs.service"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("pkill")
+        .args(["-x", "vlc-live-subs"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn stop_and_remove_service() -> Result<()> {
+    let _ = Command::new("systemctl")
+        .args(["--user", "disable", "--now", "vlc-live-subs.service"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = stop_background_service();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        let _ = std::fs::remove_file(home_path.join(".config/systemd/user/vlc-live-subs.service"));
+        let _ = std::fs::remove_file(home_path.join(".config/autostart/vlc-live-subs.desktop"));
+        let _ = std::fs::remove_file(home_path.join(".local/bin/vlc-live-subs"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_platform_app_bin_and_vlc_lua_dirs() {
+        let bin = app_bin_dir().expect("app_bin_dir");
+        assert!(bin.ends_with("bin"));
+
+        let exe = installed_exe_path().expect("installed_exe_path");
+        assert!(
+            exe.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .starts_with("vlc-live-subs")
+        );
+
+        let lua_dirs = vlc_lua_extension_dirs().expect("vlc_lua_extension_dirs");
+        assert!(!lua_dirs.is_empty());
+        assert!(lua_dirs[0].ends_with("extensions"));
+    }
+
+    #[test]
+    fn embedded_vlc_lua_extension_has_required_entrypoints() {
+        let lua = include_str!("../vlc/live_subs.lua");
+        assert!(lua.contains("function descriptor()"));
+        assert!(lua.contains("function activate()"));
+        assert!(lua.contains("llm_model="));
+        assert!(lua.contains("/health"));
+    }
+
+    #[test]
+    fn find_existing_ffmpeg_resolves_to_absolute_path_when_present() {
+        if let Some(resolved) = find_existing_ffmpeg("ffmpeg") {
+            assert!(
+                Path::new(&resolved).is_absolute(),
+                "expected absolute path for daemon safety, got: {resolved}"
+            );
+        }
+    }
+}

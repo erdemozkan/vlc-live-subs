@@ -2,12 +2,13 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use ct2rs::tokenizers::hf::Tokenizer as HfTokenizer;
 use ct2rs::{Config, Device, Tokenizer as Ct2Tokenizer, TranslationOptions, Translator};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use crate::languages::to_nllb_code;
 use crate::models::ensure_nllb_model_ready;
@@ -282,35 +283,48 @@ impl SubtitleTranslator for NllbTranslator {
     }
 }
 
-/// Lazy loader that downloads & initializes `NllbTranslator` once on first any-to-any request.
+/// Lazy loader that downloads & initializes `NllbTranslator` on demand and can unload on idle.
 pub struct LazyTranslator {
     override_dir: Option<PathBuf>,
-    cell: OnceCell<Arc<NllbTranslator>>,
+    slot: Mutex<Option<Arc<NllbTranslator>>>,
+    loaded: AtomicBool,
 }
 
 impl LazyTranslator {
     pub fn new(override_dir: Option<PathBuf>) -> Self {
         Self {
             override_dir,
-            cell: OnceCell::new(),
+            slot: Mutex::new(None),
+            loaded: AtomicBool::new(false),
         }
     }
 
     pub async fn get_or_load(&self) -> Result<Arc<NllbTranslator>> {
-        let translator = self
-            .cell
-            .get_or_try_init(|| async {
-                let dir = ensure_nllb_model_ready(self.override_dir.as_deref()).await?;
-                let loaded = tokio::task::spawn_blocking(move || NllbTranslator::load(&dir))
-                    .await
-                    .context("NLLB loader task panicked")??;
-                Ok::<Arc<NllbTranslator>, anyhow::Error>(Arc::new(loaded))
-            })
-            .await?;
-        Ok(Arc::clone(translator))
+        let mut guard = self.slot.lock().await;
+        if let Some(ref existing) = *guard {
+            return Ok(Arc::clone(existing));
+        }
+        let dir = ensure_nllb_model_ready(self.override_dir.as_deref()).await?;
+        let loaded = tokio::task::spawn_blocking(move || NllbTranslator::load(&dir))
+            .await
+            .context("NLLB loader task panicked")??;
+        let arc = Arc::new(loaded);
+        *guard = Some(Arc::clone(&arc));
+        self.loaded.store(true, Ordering::Release);
+        Ok(arc)
+    }
+
+    pub async fn unload(&self) -> bool {
+        let mut guard = self.slot.lock().await;
+        let was_loaded = guard.take().is_some();
+        self.loaded.store(false, Ordering::Release);
+        if was_loaded {
+            tracing::info!("unloaded idle NLLB-200 translator from RAM");
+        }
+        was_loaded
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.cell.initialized()
+        self.loaded.load(Ordering::Acquire)
     }
 }
