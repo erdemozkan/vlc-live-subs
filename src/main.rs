@@ -90,8 +90,8 @@ struct Cli {
     #[arg(long, default_value = "nllb")]
     translator: String,
 
-    /// Local quantized LLM model alias (`gemma3-1b`, `gemma3-4b`, `translategemma-4b`, `qwen2.5-3b`, `qwen3-4b`) or local .gguf path
-    #[arg(long, default_value = "gemma3-1b")]
+    /// Local quantized LLM model alias (`translategemma-4b`, `gemma3-4b`, `gemma3-1b`, `qwen2.5-3b`, `qwen3-4b`) or local .gguf path
+    #[arg(long, default_value = "translategemma-4b")]
     llm_model: String,
 
     /// Override the 16 GiB RAM safety guard when loading large 3B-4B local LLM models

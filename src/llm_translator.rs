@@ -402,9 +402,12 @@ fn build_chat_prompt(
     context: &[String],
     style: PromptStyle,
 ) -> String {
+    // Omit previous-line context on very short fragments (<= 3 words) so TranslateGemma
+    // never leaks phrases from prior lines into a brief cue like "On France 24." or "Yes."
+    let word_count = text.split_whitespace().count();
     let mut ctx_block = String::new();
-    if !context.is_empty() {
-        ctx_block.push_str("Previous lines for context (do NOT translate these):\n");
+    if !context.is_empty() && word_count >= 4 {
+        ctx_block.push_str("Previous lines for context only (NEVER copy or translate these):\n");
         for line in context {
             ctx_block.push_str("- ");
             ctx_block.push_str(line.trim());
@@ -420,8 +423,8 @@ fn build_chat_prompt(
         let sys = format!(
             "You are a professional native {tgt_name} TV subtitle translator. \
              Translate ONLY the current line into natural, idiomatic {tgt_name} subtitles — \
-             never translate idioms literally or word-for-word. \
-             Use previous context to resolve pronouns, implied subjects, and tone. \
+             never translate idioms literally or word-for-word, and never include text from previous context. \
+             Use previous context solely to resolve pronouns and tone. \
              Output ONLY the {tgt_name} translation with no quotes, labels, or explanations."
         );
         let usr = format!(
@@ -436,8 +439,8 @@ fn build_chat_prompt(
             .join(", ");
         let sys = "You are a professional TV subtitle translator. \
              Translate ONLY the current line into natural, idiomatic subtitles for each requested language — \
-             never translate idioms literally or word-for-word. \
-             Use previous context to resolve pronouns, implied subjects, and tone. \
+             never translate idioms literally or word-for-word, and never include text from previous context. \
+             Use previous context solely to resolve pronouns and tone. \
              Output EXACTLY one line per requested language in the format `CODE: translation`, with no quotes or extra text."
             .to_string();
         let usr = format!(

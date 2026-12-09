@@ -1233,9 +1233,12 @@ async fn resolve_hls_variant_url(master_url: &str) -> ResolvedMedia {
         }
     }
 
-    // Track (bandwidth, video_url, optional_audio_url)
-    let mut best_hd: Option<(u64, String, Option<String>)> = None;
-    let mut best_any: Option<(u64, String, Option<String>)> = None;
+    // Track (bandwidth, video_url, optional_audio_url).
+    // Cap auto-selected HLS bitrate at <= 2.5 Mbps (540p/720p) so Wi-Fi/CDN hiccups never
+    // starve VLC's live buffer, falling back to the lowest available variant if all exceed 2.5 Mbps.
+    const MAX_LIVE_HLS_BW: u64 = 2_500_000;
+    let mut best_smooth: Option<(u64, String, Option<String>)> = None;
+    let mut lowest_any: Option<(u64, String, Option<String>)> = None;
 
     for i in 0..lines.len() {
         let line = lines[i];
@@ -1262,22 +1265,22 @@ async fn resolve_hls_variant_url(master_url: &str) -> ResolvedMedia {
         let height = extract_resolution_height(line).unwrap_or(0);
         let resolved = resolve_relative_url(&final_url, uri);
 
-        if height > 0 && height <= 720 {
-            if best_hd.as_ref().map_or(true, |(b, _, _)| bw > *b) {
-                best_hd = Some((bw, resolved.clone(), audio_url.clone()));
+        if bw > 0 && bw <= MAX_LIVE_HLS_BW && (height == 0 || height <= 720) {
+            if best_smooth.as_ref().map_or(true, |(b, _, _)| bw > *b) {
+                best_smooth = Some((bw, resolved.clone(), audio_url.clone()));
             }
         }
-        if best_any.as_ref().map_or(true, |(b, _, _)| bw > *b) {
-            best_any = Some((bw, resolved, audio_url));
+        if lowest_any.as_ref().map_or(true, |(b, _, _)| bw < *b) {
+            lowest_any = Some((bw, resolved, audio_url));
         }
     }
 
-    if let Some((bw, video_url, audio_url)) = best_hd.or(best_any) {
+    if let Some((bw, video_url, audio_url)) = best_smooth.or(lowest_any) {
         tracing::info!(
             bandwidth = bw,
             video_url = %video_url,
             audio_url = ?audio_url,
-            "resolved HLS master playlist to single HD variant"
+            "resolved HLS master playlist to smooth live variant (<= 2.5 Mbps)"
         );
         return ResolvedMedia {
             video_url,
