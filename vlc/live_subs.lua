@@ -1,7 +1,7 @@
--- Live AI Subtitles — VLC Extension (v1.0.0)
+-- Live AI Subtitles — VLC Extension (v1.1.0)
 -- Talks to the local on-demand `vlc-live-subs` background service (Whisper + Silero VAD +
 -- NLLB-200 / TranslateGemma-4B wgpu). Injects multiple synced tx3g subtitle tracks directly
--- into VLC's native Subtitles -> Sub Track menu with zero Terminal commands needed.
+-- into VLC's native Subtitles -> Sub Track menu with non-blocking model downloads & live % on video.
 
 local dlg = nil
 local input_url = nil
@@ -11,25 +11,32 @@ local dd_src_lang = nil
 local input_langs = nil
 local dd_engine = nil
 local lbl_status = nil
+local last_health = nil
 
 local ENGINES = {
     {
         id = 1,
         translator = "llm",
         llm_model = "translategemma-4b",
-        label = "TranslateGemma-4B (Idiomatic AI — Best Quality, ~2.5 GB GPU)"
+        cache_key = "translategemma_4b_cached",
+        size_hint = "~2.3 GB",
+        base_label = "TranslateGemma-4B (Idiomatic AI — Best Quality)"
     },
     {
         id = 2,
         translator = "nllb",
         llm_model = "",
-        label = "NLLB-200 INT8 (Fast & Lightweight — ~600 MB CPU)"
+        cache_key = "nllb_cached",
+        size_hint = "~616 MB",
+        base_label = "NLLB-200 INT8 (Fast & Lightweight CPU)"
     },
     {
         id = 3,
         translator = "llm",
         llm_model = "gemma3-1b",
-        label = "Gemma-3-1B (Compact GPU LLM — ~950 MB GPU)"
+        cache_key = "gemma3_1b_cached",
+        size_hint = "~806 MB",
+        base_label = "Gemma-3-1B (Compact GPU LLM)"
     },
 }
 
@@ -52,7 +59,7 @@ local SRC_LANGS = {
 function descriptor()
     return {
         title = "Live AI Subtitles",
-        version = "1.0.0",
+        version = "1.1.0",
         author = "vlc-live-subs",
         shortdesc = "Live multilingual AI subtitles (TranslateGemma-4B & NLLB-200)",
         description = "On-demand live multilingual subtitles injected natively into VLC's Subtitles -> Sub Track menu.",
@@ -86,19 +93,66 @@ local function lookup_item(tbl, selected_id)
     return tbl[1]
 end
 
-local function check_service_health(base_url)
+local function json_bool(raw, field)
+    return string.find(raw, "\"" .. field .. "\":true", 1, true) ~= nil
+end
+
+local function json_string(raw, field)
+    local pat = "\"" .. field .. "\":\"([^\"]*)\""
+    return string.match(raw, pat)
+end
+
+local function fetch_service_health(base_url)
     local ok, s = pcall(function()
         return vlc.stream(base_url .. "/health")
     end)
     if not ok or not s then
-        return false
+        return { online = false }
     end
-    local line = s:readline()
-    return line ~= nil and string.find(line, "\"ok\"", 1, true) ~= nil
+    local raw = s:readline() or ""
+    if string.find(raw, "\"ok\"", 1, true) == nil then
+        return { online = false }
+    end
+    return {
+        online = true,
+        whisper_cached = json_bool(raw, "whisper_cached"),
+        vad_cached = json_bool(raw, "vad_cached"),
+        nllb_cached = json_bool(raw, "nllb_cached"),
+        translategemma_4b_cached = json_bool(raw, "translategemma_4b_cached"),
+        gemma3_1b_cached = json_bool(raw, "gemma3_1b_cached"),
+        setup_active = json_bool(raw, "setup_active"),
+        setup_status = json_string(raw, "setup_status"),
+    }
+end
+
+local function engine_dropdown_label(item, h)
+    if h and h.online then
+        if h[item.cache_key] then
+            return item.base_label .. " [Ready - Cached]"
+        else
+            return item.base_label .. " [" .. item.size_hint .. " auto-download on 1st use]"
+        end
+    end
+    return item.base_label .. " (" .. item.size_hint .. ")"
+end
+
+local function format_health_banner(h)
+    if not h or not h.online then
+        return "Background service offline on 127.0.0.1:8787 — run the VLC Live Subtitles installer once."
+    end
+    if h.setup_status and h.setup_status ~= "" then
+        return h.setup_status
+    end
+    local speech_state = h.whisper_cached and "Speech AI cached" or "Speech AI (~182 MB) auto-downloads on 1st use"
+    if h.translategemma_4b_cached or h.nllb_cached or h.gemma3_1b_cached then
+        return "Service Ready (" .. speech_state .. "). Video starts immediately; switch languages anytime via Subtitles -> Sub Track (or press V)."
+    end
+    return "Service Ready (" .. speech_state .. "). First time you start translation, video plays immediately while live % download progress shows right on screen!"
 end
 
 function activate()
     dlg = vlc.dialog("Live AI Subtitles")
+    last_health = fetch_service_health("http://127.0.0.1:8787")
 
     dlg:add_label("Media URL (auto-filled from active VLC stream/file):", 1, 1, 2, 1)
     input_url = dlg:add_text_input(current_media_uri(), 1, 2, 2, 1)
@@ -115,7 +169,7 @@ function activate()
     dlg:add_label("AI Translation Engine:", 1, 5, 1, 1)
     dd_engine = dlg:add_dropdown(2, 5, 1, 1)
     for _, item in ipairs(ENGINES) do
-        dd_engine:add_value(item.label, item.id)
+        dd_engine:add_value(engine_dropdown_label(item, last_health), item.id)
     end
 
     dlg:add_label("Sync Delay Buffer (ms):", 1, 6, 1, 1)
@@ -125,25 +179,21 @@ function activate()
     input_proxy = dlg:add_text_input("http://127.0.0.1:8787", 2, 7, 1, 1)
 
     dlg:add_button("Start Live Subtitles", start_proxy, 1, 8, 1, 1)
-    dlg:add_button("Refresh Current URL", refresh_url, 2, 8, 1, 1)
+    dlg:add_button("Refresh URL & Progress", refresh_url, 2, 8, 1, 1)
 
-    local healthy = check_service_health("http://127.0.0.1:8787")
-    local init_msg = healthy
-        and "Ready (background AI service active). Switch tracks anytime via Subtitles -> Sub Track (or press V)."
-        or "Background service offline on 127.0.0.1:8787 — run the VLC Live Subtitles installer once."
-    lbl_status = dlg:add_label(init_msg, 1, 9, 2, 1)
+    lbl_status = dlg:add_label(format_health_banner(last_health), 1, 9, 2, 1)
 end
 
 function refresh_url()
     if input_url then
-        input_url:set_text(current_media_uri())
+        local cur = current_media_uri()
+        if cur and cur ~= "" then
+            input_url:set_text(cur)
+        end
     end
     if lbl_status and input_proxy then
-        if check_service_health(input_proxy:get_text()) then
-            lbl_status:set_text("Background AI service is online and ready.")
-        else
-            lbl_status:set_text("Cannot reach " .. input_proxy:get_text() .. " — check that vlc-live-subs is installed.")
-        end
+        last_health = fetch_service_health(input_proxy:get_text())
+        lbl_status:set_text(format_health_banner(last_health))
     end
 end
 
@@ -187,11 +237,20 @@ function start_proxy()
         proxied = proxied .. "&llm_model=" .. url_encode(eng_item.llm_model)
     end
 
-    lbl_status:set_text(string.format(
-        "Starting [%s] via %s (first run auto-downloads models; switch via Subtitles -> Sub Track)...",
-        langs,
-        eng_item.translator:upper()
-    ))
+    last_health = fetch_service_health(base)
+    local is_cached = last_health and last_health.online and last_health[eng_item.cache_key] and last_health.whisper_cached
+    if is_cached then
+        lbl_status:set_text(string.format(
+            "Starting [%s] (models cached — instant offline mode). Switch languages via Subtitles -> Sub Track (or press V).",
+            langs
+        ))
+    else
+        lbl_status:set_text(string.format(
+            "Video starting immediately! Downloading %s in background — watch live %% progress as subtitles right on the video!",
+            eng_item.size_hint
+        ))
+    end
+
     vlc.playlist.add({
         {
             path = proxied,

@@ -305,6 +305,7 @@ impl LazyTranslator {
             return Ok(Arc::clone(existing));
         }
         let dir = ensure_nllb_model_ready(self.override_dir.as_deref()).await?;
+        crate::models::set_model_stage("Loading into CPU memory", "NLLB-200 Translator");
         let loaded = tokio::task::spawn_blocking(move || NllbTranslator::load(&dir))
             .await
             .context("NLLB loader task panicked")??;

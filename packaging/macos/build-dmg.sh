@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a zero-Terminal double-clickable macOS `.dmg` installer containing:
-#   - "Install VLC Live Subtitles.app" (native Cocoa/AppleScript installer bundle)
+#   - "Install VLC Live Subtitles.app" (native Cocoa progress-bar installer compiled via osacompile)
 #   - "Uninstall VLC Live Subtitles.command"
 set -euo pipefail
 
@@ -18,62 +18,75 @@ mkdir -p "$OUT_DIR"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
+mkdir -p "$STAGE/dmg"
 APP_NAME="Install VLC Live Subtitles.app"
 APP_DIR="$STAGE/dmg/$APP_NAME"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+APPLESCRIPT_SRC="$STAGE/installer.applescript"
 
+cat > "$APPLESCRIPT_SRC" << 'APPLESCRIPT'
+on run
+    set resPath to POSIX path of (path to resource "vlc-live-subs")
+    set choiceDialog to display dialog "Install VLC Live AI Subtitles?" & return & return & "• Installs the VLC Extension (VLC -> Extensions -> Live AI Subtitles)" & return & "• Starts the zero-RAM on-demand AI service (~11 MB idle)" & return & "• Configures FFmpeg & downloads Core Speech AI (~182 MB)" & return & return & "Larger translation models (TranslateGemma-4B ~2.3 GB or NLLB-200 ~616 MB) download automatically on first use inside VLC while video plays with live % progress on screen — or choose Full Preload below." buttons {"Cancel", "Full Preload (~2.5 GB)", "Fast Install (~182 MB)"} default button "Fast Install (~182 MB)" with title "VLC Live AI Subtitles (v1.1)"
+    set btn to button returned of choiceDialog
+    if btn is "Cancel" then
+        return
+    end if
+
+    set extraArg to ""
+    if btn is "Full Preload (~2.5 GB)" then
+        set extraArg to " --prefetch-translator translategemma-4b"
+    end if
+
+    set progFile to "/tmp/vlc-live-subs-install.progress"
+    set logFile to "/tmp/vlc-live-subs-install.log"
+    set statusFile to "/tmp/vlc-live-subs-install.exit"
+    set pidFile to "/tmp/vlc-live-subs-install.pid"
+
+    do shell script "rm -f " & quoted form of progFile & " " & quoted form of logFile & " " & quoted form of statusFile & " " & quoted form of pidFile
+    do shell script "( " & quoted form of resPath & " --install --progress-file " & quoted form of progFile & extraArg & " >" & quoted form of logFile & " 2>&1; echo $? >" & quoted form of statusFile & " ) </dev/null >/dev/null 2>&1 & echo $! >" & quoted form of pidFile
+
+    set progress total steps to 100
+    set progress completed steps to 2
+    set progress description to "Installing VLC Live AI Subtitles..."
+    set progress additional description to "Starting setup..."
+
+    repeat
+        delay 0.25
+        try
+            set rawLine to do shell script "cat " & quoted form of progFile & " 2>/dev/null || true"
+            if rawLine is not "" then
+                set AppleScript's text item delimiters to tab
+                set parts to text items of rawLine
+                set AppleScript's text item delimiters to ""
+                if (count of parts) ≥ 3 then
+                    set pctVal to (item 1 of parts) as integer
+                    set progress completed steps to pctVal
+                    set progress description to (item 2 of parts)
+                    set progress additional description to (item 3 of parts)
+                end if
+            end if
+        end try
+
+        set doneFlag to do shell script "if [ -f " & quoted form of statusFile & " ]; then cat " & quoted form of statusFile & "; else echo running; fi"
+        if doneFlag is not "running" then
+            exit repeat
+        end if
+    end repeat
+
+    set progress completed steps to 100
+    if doneFlag is "0" then
+        display dialog "VLC Live AI Subtitles is installed and ready!" & return & return & "1. Open (or restart) VLC Media Player." & return & "2. Play any live stream or video." & return & "3. Click VLC -> Extensions -> Live AI Subtitles." & return & return & "(Any uncached translation model downloads automatically while your video plays, showing live % progress right on screen!)" buttons {"OK"} default button "OK" with title "Installation Complete"
+    else
+        set errTail to do shell script "tail -n 10 " & quoted form of logFile & " 2>/dev/null || echo 'Unknown installer error'"
+        display alert "Installation Failed" message errTail as critical
+    end if
+end run
+APPLESCRIPT
+
+/usr/bin/osacompile -o "$APP_DIR" "$APPLESCRIPT_SRC"
+mkdir -p "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/Resources/vlc-live-subs"
 chmod 755 "$APP_DIR/Contents/Resources/vlc-live-subs"
-
-cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>installer-launcher</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.vlclivesubs.installer</string>
-    <key>CFBundleName</key>
-    <string>Install VLC Live Subtitles</string>
-    <key>CFBundleDisplayName</key>
-    <string>Install VLC Live Subtitles</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-</dict>
-</plist>
-PLIST
-
-cat > "$APP_DIR/Contents/MacOS/installer-launcher" << 'LAUNCHER'
-#!/usr/bin/env bash
-set -euo pipefail
-RES_DIR="$(cd "$(dirname "$0")/../Resources" && pwd)"
-BIN="$RES_DIR/vlc-live-subs"
-
-CHOICE="$(osascript -e 'button returned of (display dialog "Install VLC Live AI Subtitles?\n\n• Installs the VLC Extension (VLC -> Extensions -> Live AI Subtitles)\n• Starts the zero-RAM on-demand AI service (~5 MB idle)\n• Auto-configures ffmpeg if needed" buttons {"Cancel", "Install"} default button "Install" with title "VLC Live AI Subtitles")' 2>/dev/null || echo "Cancel")"
-
-if [[ "$CHOICE" != "Install" ]]; then
-    exit 0
-fi
-
-LOG_FILE="/tmp/vlc-live-subs-install.log"
-if "$BIN" --install >"$LOG_FILE" 2>&1; then
-    osascript -e 'display dialog "VLC Live AI Subtitles is installed and ready!\n\n1. Open (or restart) VLC Media Player.\n2. Play any live stream or video.\n3. Click VLC -> Extensions -> Live AI Subtitles." buttons {"OK"} default button "OK" with title "Installation Complete"' >/dev/null 2>&1 || true
-else
-    ERR_TAIL="$(tail -n 8 "$LOG_FILE" | tr '"' "'" )"
-    osascript -e "display alert \"Installation Failed\" message \"$ERR_TAIL\" as critical" >/dev/null 2>&1 || true
-    exit 1
-fi
-LAUNCHER
-chmod 755 "$APP_DIR/Contents/MacOS/installer-launcher"
 
 # Ad-hoc sign the bundle so macOS Apple Silicon launches it cleanly
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true

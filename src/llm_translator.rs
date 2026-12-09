@@ -284,6 +284,7 @@ impl LazyLlmTranslator {
 
         let allow_high_mem = self.allow_high_memory;
         let files = ensure_llm_model_ready(&requested).await?;
+        crate::models::set_model_stage("Loading into GPU memory", &files.label);
         let loaded = tokio::task::spawn_blocking(move || {
             WgpuLlmTranslator::load(&files, allow_high_mem)
         })

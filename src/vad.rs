@@ -97,6 +97,12 @@ impl SileroVadSegmenter {
         })
     }
 
+    /// Anchor the segmenter's sample counter to the stream's elapsed PCM sample count when
+    /// models finished downloading/loading mid-stream so subtitle timestamps stay 100% synced.
+    pub fn set_initial_samples(&mut self, initial_samples: u64) {
+        self.total_samples = initial_samples;
+    }
+
     /// Push a chunk of 16 kHz mono samples (typically `STEP_SAMPLES` = 160 ms) and return
     /// any completed natural speech segments ready for Whisper.
     pub fn push_samples(&mut self, samples: &[f32]) -> Vec<SpeechSegment> {

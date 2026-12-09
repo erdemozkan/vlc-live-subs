@@ -15,8 +15,12 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use futures::StreamExt;
-use tokio::io::AsyncWriteExt;
+
+use crate::models::{
+    check_cached_models, clear_model_progress, configure_installer_progress,
+    download_file_with_progress, ensure_llm_model_ready, ensure_model_ready,
+    ensure_nllb_model_ready, ensure_vad_model_ready, report_installer_milestone,
+};
 
 /// Per-user application directory holding `bin/vlc-live-subs` and standalone `bin/ffmpeg`.
 pub fn app_home_dir() -> Result<PathBuf> {
@@ -229,9 +233,10 @@ pub async fn ensure_ffmpeg_ready(requested: &str) -> Result<String> {
         dest = %target_bin.display(),
         "ffmpeg not found on system; downloading standalone static ffmpeg..."
     );
-    println!("Downloading standalone ffmpeg ({url})...");
-    download_file(url, &archive_path).await?;
+    println!("      ffmpeg not found on system — downloading standalone static ffmpeg...");
+    download_file_with_progress(url, &archive_path, "FFmpeg Media Engine").await?;
 
+    report_installer_milestone(28, "Step 2 of 5: Extracting FFmpeg", "Unpacking standalone ffmpeg binary...");
     extract_ffmpeg_archive(&archive_path, &bin_dir, &target_bin)?;
     let _ = tokio::fs::remove_file(&archive_path).await;
 
@@ -381,30 +386,46 @@ fn find_file_recursive(dir: &Path, wanted_name: &str) -> Option<PathBuf> {
     None
 }
 
-async fn download_file(url: &str, dest: &Path) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .user_agent("vlc-live-subs/1.0")
-        .connect_timeout(Duration::from_secs(20))
-        .build()?;
-    let resp = client.get(url).send().await?.error_for_status()?;
-    let tmp = dest.with_extension("part");
-    let mut file = tokio::fs::File::create(&tmp).await?;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes).await?;
+/// Options controlling `--install` model pre-fetching and GUI progress reporting.
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    pub port: u16,
+    pub whisper_model: String,
+    pub skip_model_prefetch: bool,
+    pub prefetch_translator: Option<String>,
+    pub progress_file: Option<PathBuf>,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            port: 8787,
+            whisper_model: "small".to_string(),
+            skip_model_prefetch: false,
+            prefetch_translator: None,
+            progress_file: None,
+        }
     }
-    file.flush().await?;
-    drop(file);
-    tokio::fs::rename(&tmp, dest).await?;
-    Ok(())
 }
 
 /// Full 1-command installation across macOS, Windows, and Linux:
-/// installs the binary, ensures `ffmpeg`, installs the VLC Lua extension, registers & starts
-/// the zero-RAM on-demand login background service, and verifies `/health`.
-pub async fn run_full_install(lua_source: &str, port: u16) -> Result<()> {
-    println!("=== Installing VLC Live AI Subtitles ===");
+/// 1. Installs the `vlc-live-subs` engine binary
+/// 2. Verifies or downloads standalone `ffmpeg` (with live `%` progress)
+/// 3. Pre-downloads Core Speech AI (`Silero VAD` + `Whisper`, ~182 MB) with live `%` progress
+///    (plus optional translator pre-fetch if requested)
+/// 4. Installs the VLC Lua Extension (`live_subs.lua`)
+/// 5. Registers & starts the zero-RAM on-demand login background service and verifies `/health`
+pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<()> {
+    println!("=== Installing VLC Live AI Subtitles (v1.1) ===");
+    println!("This setup configures your VLC Extension, background AI helper, FFmpeg, and Core Speech AI.\n");
+
+    configure_installer_progress(
+        true,
+        opts.progress_file.clone(),
+        2,
+        10,
+        "Step 1 of 5: Installing Engine Binary",
+    );
 
     // 1. Copy binary to user application bin dir.
     let current_exe = std::env::current_exe().context("failed to determine current executable")?;
@@ -432,24 +453,120 @@ pub async fn run_full_install(lua_source: &str, port: u16) -> Result<()> {
         perms.set_mode(0o755);
         std::fs::set_permissions(&target_exe, perms)?;
     }
-    println!("[1/4] Installed engine binary: {}", target_exe.display());
+    println!("[1/5] Installed engine binary: {}", target_exe.display());
 
     // 2. Ensure `ffmpeg` is available (detects system ffmpeg or auto-downloads static binary).
+    configure_installer_progress(
+        true,
+        None,
+        10,
+        30,
+        "Step 2 of 5: Verifying FFmpeg Media Engine",
+    );
     let ffmpeg_path = ensure_ffmpeg_ready("ffmpeg").await?;
-    println!("[2/4] Verified ffmpeg: {ffmpeg_path}");
+    println!("[2/5] Verified ffmpeg: {ffmpeg_path}");
 
-    // 3. Install VLC Lua extension into all user VLC folders.
-    let lua_paths = install_vlc_lua_only(lua_source)?;
-    for p in &lua_paths {
-        println!("[3/4] Installed VLC Extension: {}", p.display());
+    // 3. Pre-download Core Speech AI (`Silero VAD` + `Whisper`) with real-time progress bar
+    // so speech transcription is ready immediately on first launch in VLC!
+    if opts.skip_model_prefetch {
+        report_installer_milestone(
+            85,
+            "Step 3 of 5: Skipping AI Model Preload",
+            "Models will download automatically on first use inside VLC.",
+        );
+        println!("[3/5] Skipped AI model preload (will auto-download with live % inside VLC).");
+    } else {
+        let cached_before = check_cached_models(&opts.whisper_model);
+        let has_extra_translator = opts
+            .prefetch_translator
+            .as_deref()
+            .map(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
+            .unwrap_or(false);
+        let speech_end_pct = if has_extra_translator { 52 } else { 85 };
+
+        if cached_before.vad_cached && cached_before.whisper_cached {
+            report_installer_milestone(
+                speech_end_pct,
+                "Step 3 of 5: Core Speech AI Ready",
+                "Whisper + Silero VAD already cached locally.",
+            );
+            let _ = ensure_vad_model_ready(None).await?;
+            let _ = ensure_model_ready(&opts.whisper_model).await?;
+            println!(
+                "[3/5] Verified Core Speech AI (Whisper `{}` + Silero VAD): already cached!",
+                opts.whisper_model
+            );
+        } else {
+            println!(
+                "[3/5] Downloading Core Speech AI (Silero VAD + Whisper `{}`, ~182 MB)...",
+                opts.whisper_model
+            );
+            configure_installer_progress(
+                true,
+                None,
+                30,
+                34,
+                "Step 3 of 5: Downloading Silero Voice Detector",
+            );
+            let _ = ensure_vad_model_ready(None).await?;
+
+            configure_installer_progress(
+                true,
+                None,
+                34,
+                speech_end_pct,
+                &format!("Step 3 of 5: Downloading Whisper Speech AI ({})", opts.whisper_model),
+            );
+            let _ = ensure_model_ready(&opts.whisper_model).await?;
+            println!("      Core Speech AI cached and ready!");
+        }
+
+        if let Some(ref tr) = opts.prefetch_translator {
+            let norm = tr.trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm != "none" {
+                println!("      Pre-downloading AI Translation Model (`{norm}`)...");
+                configure_installer_progress(
+                    true,
+                    None,
+                    speech_end_pct,
+                    88,
+                    &format!("Step 3 of 5: Downloading AI Translator ({norm})"),
+                );
+                if norm == "nllb" || norm == "nllb-200" {
+                    let _ = ensure_nllb_model_ready(None).await?;
+                } else {
+                    let _ = ensure_llm_model_ready(&norm).await?;
+                }
+                println!("      Translation model `{norm}` cached and ready!");
+            }
+        }
     }
 
-    // 4. Register & start the zero-RAM on-demand background service (`--service`).
-    register_and_start_service(&target_exe, &ffmpeg_path, port)?;
-    println!("[4/4] Registered & started on-demand background service (port {port})");
+    // 4. Install VLC Lua extension into all user VLC folders.
+    report_installer_milestone(
+        90,
+        "Step 4 of 5: Installing VLC Extension",
+        "Copying live_subs.lua into VLC extensions folder...",
+    );
+    let lua_paths = install_vlc_lua_only(lua_source)?;
+    for p in &lua_paths {
+        println!("[4/5] Installed VLC Extension: {}", p.display());
+    }
+
+    // 5. Register & start the zero-RAM on-demand background service (`--service`).
+    report_installer_milestone(
+        95,
+        "Step 5 of 5: Starting On-Demand Background Service",
+        "Registering login service and checking /health...",
+    );
+    register_and_start_service(&target_exe, &ffmpeg_path, opts.port)?;
+    println!(
+        "[5/5] Registered & started on-demand background service (port {})",
+        opts.port
+    );
 
     // Verify `/health` responds cleanly.
-    let health_url = format!("http://127.0.0.1:{port}/health");
+    let health_url = format!("http://127.0.0.1:{}/health", opts.port);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
@@ -464,20 +581,55 @@ pub async fn run_full_install(lua_source: &str, port: u16) -> Result<()> {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    report_installer_milestone(
+        100,
+        "Installation Complete!",
+        "VLC Live AI Subtitles is installed and ready.",
+    );
+    configure_installer_progress(false, None, 100, 100, "Done");
+    clear_model_progress();
+
+    let final_cache = check_cached_models(&opts.whisper_model);
     if healthy {
-        println!("\nSUCCESS! VLC Live AI Subtitles is ready (using ~5 MB idle RAM, 0 MB GPU).");
+        println!("\nSUCCESS! VLC Live AI Subtitles is ready (~11 MB idle RAM, 0 MB GPU).");
     } else {
         println!(
             "\nInstalled! (Background service is starting on {health_url}; if needed, log out/in once.)"
         );
     }
-    println!("How to use:");
+    println!("\nAI Model Cache Status:");
+    println!(
+        "  • Core Speech AI (Whisper `{}` + Silero VAD): {}",
+        opts.whisper_model,
+        if final_cache.whisper_cached && final_cache.vad_cached {
+            "CACHED & READY"
+        } else {
+            "Will auto-download on 1st stream"
+        }
+    );
+    println!(
+        "  • TranslateGemma-4B (Idiomatic GPU LLM, ~2.3 GB): {}",
+        if final_cache.translategemma_4b_cached {
+            "CACHED & READY"
+        } else {
+            "Auto-downloads on 1st use inside VLC (video plays immediately with live % on screen!)"
+        }
+    );
+    println!(
+        "  • NLLB-200 INT8 (Fast CPU Translator, ~616 MB):   {}",
+        if final_cache.nllb_cached {
+            "CACHED & READY"
+        } else {
+            "Auto-downloads on 1st use inside VLC (video plays immediately with live % on screen!)"
+        }
+    );
+    println!("\nHow to use:");
     println!("  1. Open (or restart) VLC Media Player and play any stream or video.");
     #[cfg(target_os = "macos")]
     println!("  2. Click: VLC -> Extensions -> Live AI Subtitles");
     #[cfg(not(target_os = "macos"))]
     println!("  2. Click: View -> Live AI Subtitles");
-    println!("  3. Choose your languages & engine (Fast NLLB or Idiomatic TranslateGemma-4B) and click Start!");
+    println!("  3. Choose your languages & engine and click Start — switch tracks anytime under Subtitles -> Sub Track!");
     Ok(())
 }
 

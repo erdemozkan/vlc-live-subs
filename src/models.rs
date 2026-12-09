@@ -1,7 +1,11 @@
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
+use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
 const HF_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
@@ -73,7 +77,7 @@ pub async fn ensure_model_ready(model_spec: &str) -> Result<PathBuf> {
     }
 
     let url = format!("{HF_BASE_URL}/{filename}");
-    download_file(&url, &dest, model_spec).await?;
+    download_file_with_progress(&url, &dest, model_spec).await?;
     Ok(dest)
 }
 
@@ -100,7 +104,7 @@ pub async fn ensure_vad_model_ready(override_path: Option<&Path>) -> Result<Path
         }
     }
 
-    download_file(HF_VAD_URL, &dest, "silero-vad").await?;
+    download_file_with_progress(HF_VAD_URL, &dest, "silero-vad").await?;
     Ok(dest)
 }
 
@@ -134,7 +138,7 @@ pub async fn ensure_nllb_model_ready(override_dir: Option<&Path>) -> Result<Path
         {
             all_present = false;
             let url = format!("{HF_NLLB_BASE_URL}/{fname}");
-            download_file(&url, &p, &format!("nllb-200/{fname}")).await?;
+            download_file_with_progress(&url, &p, &format!("nllb-200/{fname}")).await?;
         }
     }
 
@@ -252,7 +256,7 @@ pub async fn ensure_llm_model_ready(model_spec: &str) -> Result<LlmModelFiles> {
             .unwrap_or(true)
     {
         cached = false;
-        download_file(tok_url, &tokenizer_path, &format!("{dir_name}/tokenizer.json")).await?;
+        download_file_with_progress(tok_url, &tokenizer_path, &format!("{label} tokenizer")).await?;
     }
     if !gguf_path.exists()
         || tokio::fs::metadata(&gguf_path)
@@ -261,7 +265,7 @@ pub async fn ensure_llm_model_ready(model_spec: &str) -> Result<LlmModelFiles> {
             .unwrap_or(true)
     {
         cached = false;
-        download_file(gguf_url, &gguf_path, label).await?;
+        download_file_with_progress(gguf_url, &gguf_path, label).await?;
     }
 
     if cached {
@@ -276,17 +280,255 @@ pub async fn ensure_llm_model_ready(model_spec: &str) -> Result<LlmModelFiles> {
     })
 }
 
-async fn download_file(url: &str, dest: &Path, label: &str) -> Result<()> {
+/// Real-time model download & GPU/CPU initialization progress snapshot shared across:
+/// - Live on-screen VLC subtitles (`[AI Setup] Downloading ... 42%`)
+/// - `/health` endpoint & VLC Lua Extension dialog
+/// - CLI / GUI installer progress bars (`--install` & `--progress-file`)
+#[derive(Debug, Clone, Default)]
+pub struct ProgressSnapshot {
+    pub active: bool,
+    pub stage: String,
+    pub label: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_mbps: f64,
+    pub error_message: Option<String>,
+    pub error_until: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct CliProgressConfig {
+    enabled: bool,
+    progress_file: Option<PathBuf>,
+    pct_start: u8,
+    pct_end: u8,
+    step_title: String,
+}
+
+struct GlobalProgressState {
+    snap: ProgressSnapshot,
+    cli: CliProgressConfig,
+}
+
+static PROGRESS_HUB: OnceLock<Mutex<GlobalProgressState>> = OnceLock::new();
+
+fn hub() -> &'static Mutex<GlobalProgressState> {
+    PROGRESS_HUB.get_or_init(|| {
+        Mutex::new(GlobalProgressState {
+            snap: ProgressSnapshot::default(),
+            cli: CliProgressConfig::default(),
+        })
+    })
+}
+
+/// Configure live CLI progress bar & optional GUI progress file for `--install`.
+pub fn configure_installer_progress(
+    enabled: bool,
+    progress_file: Option<PathBuf>,
+    pct_start: u8,
+    pct_end: u8,
+    step_title: &str,
+) {
+    if let Ok(mut g) = hub().lock() {
+        g.cli.enabled = enabled;
+        if progress_file.is_some() {
+            g.cli.progress_file = progress_file;
+        } else if !enabled {
+            g.cli.progress_file = None;
+        }
+        g.cli.pct_start = pct_start;
+        g.cli.pct_end = pct_end.max(pct_start);
+        g.cli.step_title = step_title.to_string();
+        write_installer_progress_file(&g.cli, pct_start, step_title, "Starting...");
+    }
+}
+
+/// Emit an explicit installer milestone (`0..=100%`) to the GUI progress file if configured.
+pub fn report_installer_milestone(pct: u8, title: &str, detail: &str) {
+    if let Ok(mut g) = hub().lock() {
+        g.cli.pct_start = pct;
+        g.cli.step_title = title.to_string();
+        write_installer_progress_file(&g.cli, pct, title, detail);
+    }
+}
+
+fn write_installer_progress_file(cli: &CliProgressConfig, pct: u8, title: &str, detail: &str) {
+    let Some(ref path) = cli.progress_file else {
+        return;
+    };
+    let clean_title = title.replace(['\t', '\n', '\r'], " ");
+    let clean_detail = detail.replace(['\t', '\n', '\r'], " ");
+    let line = format!("{}\t{}\t{}\n", pct.min(100), clean_title, clean_detail);
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, line.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::write(path, line.as_bytes());
+    }
+}
+
+/// Set a non-download initialization stage (e.g. `"Loading into GPU memory"`).
+pub fn set_model_stage(stage: &str, label: &str) {
+    if let Ok(mut g) = hub().lock() {
+        g.snap.active = true;
+        g.snap.stage = stage.to_string();
+        g.snap.label = friendly_model_label(label);
+        g.snap.downloaded_bytes = 0;
+        g.snap.total_bytes = None;
+        g.snap.speed_mbps = 0.0;
+        g.snap.error_message = None;
+        g.snap.error_until = None;
+    }
+}
+
+/// Clear active progress once all required AI models for the stream are ready.
+pub fn clear_model_progress() {
+    if let Ok(mut g) = hub().lock() {
+        g.snap.active = false;
+        g.snap.stage.clear();
+        g.snap.downloaded_bytes = 0;
+        g.snap.total_bytes = None;
+        g.snap.speed_mbps = 0.0;
+    }
+}
+
+/// Record a visible error message so VLC displays it on-screen for 15 seconds instead of failing silently.
+pub fn set_model_error(msg: &str) {
+    if let Ok(mut g) = hub().lock() {
+        g.snap.active = false;
+        g.snap.error_message = Some(msg.to_string());
+        g.snap.error_until = Some(Instant::now() + Duration::from_secs(15));
+    }
+}
+
+/// Snapshot current setup progress for `/health`.
+pub fn current_progress_snapshot() -> (bool, Option<String>) {
+    let banner = current_on_screen_banner();
+    let active = hub()
+        .lock()
+        .map(|g| g.snap.active)
+        .unwrap_or(false);
+    (active, banner)
+}
+
+/// Formatted single-line banner suitable for VLC `tx3g`/MKV on-screen subtitles and `/health`.
+pub fn current_on_screen_banner() -> Option<String> {
+    let g = hub().lock().ok()?;
+    if g.snap.active {
+        if let Some(total) = g.snap.total_bytes.filter(|&t| t > 0) {
+            let pct = (g.snap.downloaded_bytes.saturating_mul(100) / total).min(100);
+            let dl_mb = g.snap.downloaded_bytes as f64 / 1_048_576.0;
+            let tot_mb = total as f64 / 1_048_576.0;
+            if g.snap.speed_mbps >= 0.1 {
+                return Some(format!(
+                    "[AI Setup] {} {}: {}% ({:.0} / {:.0} MB @ {:.1} MB/s)",
+                    g.snap.stage, g.snap.label, pct, dl_mb, tot_mb, g.snap.speed_mbps
+                ));
+            }
+            return Some(format!(
+                "[AI Setup] {} {}: {}% ({:.0} / {:.0} MB)",
+                g.snap.stage, g.snap.label, pct, dl_mb, tot_mb
+            ));
+        }
+        return Some(format!(
+            "[AI Setup] {} {}...",
+            g.snap.stage, g.snap.label
+        ));
+    }
+    if let (Some(err), Some(until)) = (&g.snap.error_message, g.snap.error_until) {
+        if Instant::now() < until {
+            return Some(format!("[AI Setup Error] {err}"));
+        }
+    }
+    None
+}
+
+fn friendly_model_label(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("translategemma") {
+        "TranslateGemma-4B".to_string()
+    } else if lower.contains("gemma-3-1b") || lower.contains("gemma3-1b") {
+        "Gemma-3-1B".to_string()
+    } else if lower.contains("gemma-3-4b") || lower.contains("gemma3-4b") {
+        "Gemma-3-4B".to_string()
+    } else if lower.contains("nllb-200") {
+        "NLLB-200 Translator".to_string()
+    } else if lower.contains("silero") {
+        "Silero Voice Detector".to_string()
+    } else if lower == "small" || lower == "base" || lower == "tiny" || lower == "medium" || lower.contains("turbo") {
+        format!("Whisper Speech AI ({raw})")
+    } else if lower.contains("ffmpeg") {
+        "FFmpeg Media Engine".to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Fast (`< 0.1 ms`) check of which AI models are already downloaded in the user's OS cache.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CachedModelsStatus {
+    pub vad_cached: bool,
+    pub whisper_cached: bool,
+    pub nllb_cached: bool,
+    pub translategemma_4b_cached: bool,
+    pub gemma3_1b_cached: bool,
+}
+
+pub fn check_cached_models(whisper_spec: &str) -> CachedModelsStatus {
+    let Ok(root) = models_cache_dir() else {
+        return CachedModelsStatus::default();
+    };
+    let file_at_least = |p: PathBuf, min_bytes: u64| -> bool {
+        std::fs::metadata(p).map(|m| m.len() >= min_bytes).unwrap_or(false)
+    };
+
+    let vad_cached = file_at_least(root.join(VAD_FILENAME), 100_000);
+    let whisper_cached = if Path::new(whisper_spec).is_file() {
+        true
+    } else if let Some(fname) = resolve_model_filename(whisper_spec) {
+        file_at_least(root.join(fname), 1_000_000)
+    } else {
+        false
+    };
+    let nllb_cached = file_at_least(root.join(NLLB_DIR_NAME).join("model.bin"), 100_000_000);
+    let translategemma_4b_cached = file_at_least(
+        root.join("translategemma-4b-it-q4_k_m")
+            .join("translategemma-4b-it.Q4_K_M.gguf"),
+        1_000_000_000,
+    );
+    let gemma3_1b_cached = file_at_least(
+        root.join("gemma-3-1b-it-q4_k_m")
+            .join("google_gemma-3-1b-it-Q4_K_M.gguf"),
+        400_000_000,
+    );
+
+    CachedModelsStatus {
+        vad_cached,
+        whisper_cached,
+        nllb_cached,
+        translategemma_4b_cached,
+        gemma3_1b_cached,
+    }
+}
+
+/// Download a file atomically via `.part` temp file while broadcasting real-time `%`, `MB`,
+/// and `MB/s` speed to `ModelProgressHub`, CLI progress bar (if enabled), and GUI progress file.
+pub async fn download_file_with_progress(url: &str, dest: &Path, label: &str) -> Result<()> {
     let dir = dest.parent().context("missing parent dir")?;
+    tokio::fs::create_dir_all(dir).await?;
     let name = dest
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("model.bin");
     let part = dir.join(format!("{name}.part"));
-    tracing::info!(model = label, url = %url, dest = %dest.display(), "downloading model...");
+    let friendly = friendly_model_label(label);
+    tracing::info!(model = %friendly, url = %url, dest = %dest.display(), "downloading...");
+
+    set_model_stage("Connecting to download", &friendly);
 
     let client = reqwest::Client::builder()
-        .user_agent("vlc-live-subs/0.1")
+        .user_agent("vlc-live-subs/1.1")
+        .connect_timeout(Duration::from_secs(20))
         .build()?;
     let resp = client
         .get(url)
@@ -295,33 +537,79 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<()> {
         .with_context(|| format!("failed to request {url}"))?;
 
     if !resp.status().is_success() {
-        bail!("model download failed with HTTP {} from {url}", resp.status());
+        bail!("download failed with HTTP {} from {url}", resp.status());
     }
 
     let total_bytes = resp.content_length();
+    if let Ok(mut g) = hub().lock() {
+        g.snap.active = true;
+        g.snap.stage = "Downloading".to_string();
+        g.snap.label = friendly.clone();
+        g.snap.downloaded_bytes = 0;
+        g.snap.total_bytes = total_bytes;
+        g.snap.speed_mbps = 0.0;
+    }
+
     let mut file = tokio::fs::File::create(&part)
         .await
         .with_context(|| format!("failed to create {}", part.display()))?;
 
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
+    let started_at = Instant::now();
+    let mut last_ui_tick = Instant::now()
+        .checked_sub(Duration::from_millis(250))
+        .unwrap_or_else(Instant::now);
     let mut last_logged_pct: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("error while streaming model download")?;
+        let chunk = chunk.context("network error while streaming download")?;
         file.write_all(&chunk).await?;
         downloaded += chunk.len() as u64;
 
-        if let Some(total) = total_bytes {
-            let pct = downloaded * 100 / total.max(1);
-            if pct >= last_logged_pct + 20 || pct == 100 {
-                last_logged_pct = pct;
-                tracing::info!(
-                    model = label,
-                    "download progress: {pct}% ({:.1} / {:.1} MB)",
-                    downloaded as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0
-                );
+        let now = Instant::now();
+        let is_complete = total_bytes.map(|t| downloaded >= t).unwrap_or(false);
+        if is_complete || now.duration_since(last_ui_tick) >= Duration::from_millis(120) {
+            last_ui_tick = now;
+            let elapsed_s = started_at.elapsed().as_secs_f64().max(0.05);
+            let speed_mbps = (downloaded as f64 / 1_048_576.0) / elapsed_s;
+
+            if let Ok(mut g) = hub().lock() {
+                g.snap.active = true;
+                g.snap.stage = "Downloading".to_string();
+                g.snap.label = friendly.clone();
+                g.snap.downloaded_bytes = downloaded;
+                g.snap.total_bytes = total_bytes;
+                g.snap.speed_mbps = speed_mbps;
+
+                if g.cli.enabled {
+                    render_cli_bar(&friendly, downloaded, total_bytes, speed_mbps, false);
+                }
+                if g.cli.progress_file.is_some() {
+                    let (overall_pct, detail) = compute_installer_step_progress(
+                        &g.cli,
+                        &friendly,
+                        downloaded,
+                        total_bytes,
+                        speed_mbps,
+                    );
+                    let title = g.cli.step_title.clone();
+                    write_installer_progress_file(&g.cli, overall_pct, &title, &detail);
+                }
+            }
+
+            if let Some(total) = total_bytes {
+                let pct = downloaded * 100 / total.max(1);
+                if pct >= last_logged_pct + 20 || pct == 100 {
+                    last_logged_pct = pct;
+                    tracing::info!(
+                        model = %friendly,
+                        "download progress: {pct}% ({:.1} / {:.1} MB @ {:.1} MB/s)",
+                        downloaded as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0,
+                        speed_mbps
+                    );
+                }
             }
         }
     }
@@ -330,8 +618,135 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<()> {
     drop(file);
     tokio::fs::rename(&part, dest)
         .await
-        .with_context(|| format!("failed to finalize model file {}", dest.display()))?;
+        .with_context(|| format!("failed to finalize downloaded file {}", dest.display()))?;
 
-    tracing::info!(model = label, path = %dest.display(), "model ready");
+    let elapsed_s = started_at.elapsed().as_secs_f64().max(0.05);
+    let final_speed = (downloaded as f64 / 1_048_576.0) / elapsed_s;
+    if let Ok(g) = hub().lock() {
+        if g.cli.enabled {
+            render_cli_bar(&friendly, downloaded, Some(downloaded.max(1)), final_speed, true);
+        }
+    }
+
+    tracing::info!(model = %friendly, path = %dest.display(), "download complete");
     Ok(())
+}
+
+fn render_cli_bar(
+    label: &str,
+    downloaded: u64,
+    total_bytes: Option<u64>,
+    speed_mbps: f64,
+    finished: bool,
+) {
+    let dl_mb = downloaded as f64 / 1_048_576.0;
+    if let Some(total) = total_bytes.filter(|&t| t > 0) {
+        let pct = ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+        let tot_mb = total as f64 / 1_048_576.0;
+        let width = 24usize;
+        let filled = ((pct / 100.0) * width as f64).round() as usize;
+        let filled = filled.min(width);
+        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(width - filled));
+        if finished {
+            let _ = writeln!(
+                std::io::stdout(),
+                "\r      [{bar}] 100%  {tot_mb:.1} / {tot_mb:.1} MB  ({speed_mbps:.1} MB/s) - {label} ready!   "
+            );
+        } else {
+            let _ = write!(
+                std::io::stdout(),
+                "\r      [{bar}] {:>3.0}%  {dl_mb:>5.1} / {tot_mb:.1} MB  ({speed_mbps:.1} MB/s)   ",
+                pct
+            );
+        }
+    } else if finished {
+        let _ = writeln!(
+            std::io::stdout(),
+            "\r      Downloaded {dl_mb:.1} MB ({speed_mbps:.1} MB/s) - {label} ready!            "
+        );
+    } else {
+        let _ = write!(
+            std::io::stdout(),
+            "\r      Downloading {label}: {dl_mb:.1} MB ({speed_mbps:.1} MB/s)...   "
+        );
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn compute_installer_step_progress(
+    cli: &CliProgressConfig,
+    label: &str,
+    downloaded: u64,
+    total_bytes: Option<u64>,
+    speed_mbps: f64,
+) -> (u8, String) {
+    let dl_mb = downloaded as f64 / 1_048_576.0;
+    if let Some(total) = total_bytes.filter(|&t| t > 0) {
+        let frac = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+        let span = (cli.pct_end.saturating_sub(cli.pct_start)) as f64;
+        let overall = cli.pct_start.saturating_add((frac * span).round() as u8);
+        let tot_mb = total as f64 / 1_048_576.0;
+        let sub_pct = (frac * 100.0).round() as u64;
+        let detail = format!(
+            "{label}: {sub_pct}% ({dl_mb:.1} / {tot_mb:.1} MB @ {speed_mbps:.1} MB/s)"
+        );
+        (overall.min(99), detail)
+    } else {
+        (
+            cli.pct_start,
+            format!("{label}: {dl_mb:.1} MB ({speed_mbps:.1} MB/s)"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_on_screen_download_and_stage_banners_cleanly() {
+        if let Ok(mut g) = hub().lock() {
+            g.snap.active = true;
+            g.snap.stage = "Downloading".to_string();
+            g.snap.label = friendly_model_label("TranslateGemma-4B-IT (Q4_K_M)");
+            g.snap.downloaded_bytes = 985 * 1_048_576;
+            g.snap.total_bytes = Some(2350 * 1_048_576);
+            g.snap.speed_mbps = 28.4;
+        }
+        let banner = current_on_screen_banner().expect("active banner");
+        assert!(
+            banner.contains("[AI Setup] Downloading TranslateGemma-4B: 41% (985 / 2350 MB @ 28.4 MB/s)"),
+            "unexpected banner: {banner}"
+        );
+
+        set_model_stage("Loading into GPU memory", "TranslateGemma-4B");
+        let stage_banner = current_on_screen_banner().expect("stage banner");
+        assert_eq!(
+            stage_banner,
+            "[AI Setup] Loading into GPU memory TranslateGemma-4B..."
+        );
+
+        clear_model_progress();
+        assert!(current_on_screen_banner().is_none());
+    }
+
+    #[test]
+    fn installer_step_progress_interpolates_percentage_range() {
+        let cli = CliProgressConfig {
+            enabled: true,
+            progress_file: None,
+            pct_start: 30,
+            pct_end: 80,
+            step_title: "Downloading Whisper".to_string(),
+        };
+        let (pct, detail) = compute_installer_step_progress(
+            &cli,
+            "Whisper Speech AI (small)",
+            50 * 1_048_576,
+            Some(100 * 1_048_576),
+            25.0,
+        );
+        assert_eq!(pct, 55);
+        assert!(detail.contains("50%"));
+    }
 }

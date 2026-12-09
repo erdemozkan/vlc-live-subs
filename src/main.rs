@@ -37,14 +37,18 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing_subscriber::EnvFilter;
 
 use crate::installer::{
-    ensure_ffmpeg_ready, find_existing_ffmpeg, install_vlc_lua_only, run_full_install,
-    run_full_uninstall,
+    InstallOptions, ensure_ffmpeg_ready, find_existing_ffmpeg, install_vlc_lua_only,
+    run_full_install, run_full_uninstall,
 };
 use crate::languages::{LANGUAGES, display_name, to_iso639_2, to_whisper_code};
 use crate::llm_translator::LazyLlmTranslator;
-use crate::models::{ensure_model_ready, ensure_vad_model_ready};
+use crate::models::{
+    CachedModelsStatus, check_cached_models, clear_model_progress, current_progress_snapshot,
+    ensure_model_ready, ensure_vad_model_ready, set_model_error, set_model_stage,
+};
 use crate::pipeline::{
-    PipelineConfig, SourceSpec, SubtitleTrackConfig, start_fmp4_proxy, start_mkv_proxy,
+    LoadedAiBundle, PipelineAiInit, PipelineConfig, SourceSpec, SubtitleTrackConfig,
+    start_fmp4_proxy, start_mkv_proxy,
 };
 use crate::transcriber::{DemoTranscriber, Transcriber, WhisperRsTranscriber};
 use crate::translator::{LazyTranslator, SubtitleTranslator};
@@ -139,9 +143,21 @@ struct Cli {
     #[arg(long)]
     idle_unload_secs: Option<u64>,
 
-    /// One-step cross-platform install: installs binary, ffmpeg, VLC extension, and login background service
+    /// One-step cross-platform install: installs binary, ffmpeg, Core Speech AI, VLC extension, and login background service
     #[arg(long)]
     install: bool,
+
+    /// Skip pre-downloading the ~182 MB Core Speech AI models during `--install` (they will still auto-download inside VLC)
+    #[arg(long)]
+    skip_model_prefetch: bool,
+
+    /// Optional translation model to pre-download during `--install` (`nllb`, `translategemma-4b`, or `gemma3-1b`)
+    #[arg(long)]
+    prefetch_translator: Option<String>,
+
+    /// Optional progress status file (`PCT\tTITLE\tDETAIL`) updated live during `--install` for GUI installer wrappers
+    #[arg(long)]
+    progress_file: Option<PathBuf>,
 
     /// Stop background service and cleanly remove VLC extension + installed binary
     #[arg(long)]
@@ -257,6 +273,7 @@ impl LazyAsr {
             .to_string();
         let lang = self.whisper_lang.clone();
         let translate = self.translate;
+        set_model_stage("Initializing Speech Engine", &self.model_spec);
         let whisper = tokio::task::spawn_blocking(move || {
             WhisperRsTranscriber::load(&model_path, lang, translate, want_gpu)
         })
@@ -385,6 +402,9 @@ struct HealthResponse {
     translator: String,
     nllb_loaded: bool,
     llm_loaded: bool,
+    setup_active: bool,
+    setup_status: Option<String>,
+    cached_models: CachedModelsStatus,
     default_tracks: Vec<String>,
     delay_ms: u64,
 }
@@ -433,7 +453,14 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.install {
-        run_full_install(LUA_EXTENSION_SOURCE, cli.port).await?;
+        let opts = InstallOptions {
+            port: cli.port,
+            whisper_model: cli.model.clone(),
+            skip_model_prefetch: cli.skip_model_prefetch,
+            prefetch_translator: cli.prefetch_translator.clone(),
+            progress_file: cli.progress_file.clone(),
+        };
+        run_full_install(LUA_EXTENSION_SOURCE, opts).await?;
         return Ok(());
     }
 
@@ -504,6 +531,7 @@ async fn main() -> Result<()> {
                 let _ = nllb_translator.get_or_load().await?;
             }
         }
+        clear_model_progress();
     } else {
         tracing::info!(
             "running in on-demand --service mode (~5 MB idle RAM; AI models load only when VLC requests a stream)"
@@ -584,6 +612,15 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         translator: state.default_translator_kind.clone(),
         nllb_loaded: state.nllb_translator.is_loaded(),
         llm_loaded: state.llm_translator.is_loaded(),
+        setup_active: {
+            let (active, _) = current_progress_snapshot();
+            active
+        },
+        setup_status: {
+            let (_, banner) = current_progress_snapshot();
+            banner
+        },
+        cached_models: check_cached_models(&state.model_spec),
         default_tracks: state
             .base_config
             .subtitle_tracks
@@ -674,14 +711,57 @@ async fn resolve_ffmpeg_for_stream(state: &AppState) -> Result<String> {
     Ok(resolved)
 }
 
+async fn load_ai_bundle_for_stream(
+    state: AppState,
+    needs_translator: bool,
+    use_llm: bool,
+    llm_model_override: Option<String>,
+    active_before_start: usize,
+) -> Result<LoadedAiBundle> {
+    // Dynamic Single-GPU-Owner switching:
+    // - When LLM is requested, Whisper runs on CPU (`want_whisper_gpu = false`) so `wgpu` owns GPU exclusively.
+    // - When NLLB is requested (and no other stream is active), unload any idle GPU LLM first so Whisper can use GPU!
+    if !use_llm && state.llm_translator.is_loaded() && active_before_start == 0 {
+        state.llm_translator.unload().await;
+    }
+    let want_whisper_gpu = !use_llm && !state.llm_translator.is_loaded();
+    let (transcriber, vad_path, _) = state
+        .asr
+        .get_or_load(want_whisper_gpu, active_before_start)
+        .await?;
+
+    let translator: Option<Arc<dyn SubtitleTranslator>> = if needs_translator {
+        if use_llm {
+            if state.asr.uses_gpu() {
+                anyhow::bail!(
+                    "refusing to activate GPU LLM while Whisper currently owns the GPU; stop the active stream first"
+                );
+            }
+            let llm = state
+                .llm_translator
+                .get_or_load_model(llm_model_override.as_deref())
+                .await?;
+            Some(llm as Arc<dyn SubtitleTranslator>)
+        } else {
+            let nllb = state.nllb_translator.get_or_load().await?;
+            Some(nllb as Arc<dyn SubtitleTranslator>)
+        }
+    } else {
+        None
+    };
+
+    clear_model_progress();
+    Ok(LoadedAiBundle {
+        transcriber,
+        vad_model_path: vad_path,
+        translator,
+    })
+}
+
 async fn prepare_stream_config(
     state: &AppState,
     q: &StreamQuery,
-) -> Result<(
-    PipelineConfig,
-    Arc<dyn Transcriber>,
-    Option<Arc<dyn SubtitleTranslator>>,
-)> {
+) -> Result<(PipelineConfig, PipelineAiInit)> {
     state.activity.touch();
     let mut cfg = state.base_config.clone();
     cfg.ffmpeg_bin = resolve_ffmpeg_for_stream(state).await?;
@@ -724,46 +804,36 @@ async fn prepare_stream_config(
         .unwrap_or(&state.default_translator_kind);
     let use_llm = needs_translator && kind.eq_ignore_ascii_case("llm");
     let active_now = state.activity.active();
+    let llm_model_override = q.llm_model.clone();
+    let state_bg = state.clone();
 
-    // Dynamic Single-GPU-Owner switching:
-    // - When LLM is requested, Whisper runs on CPU (`want_whisper_gpu = false`) so `wgpu` owns GPU exclusively.
-    // - When NLLB is requested (and no other stream is active), unload any idle GPU LLM first so Whisper can use GPU!
-    if !use_llm && state.llm_translator.is_loaded() && active_now == 0 {
-        state.llm_translator.unload().await;
-    }
-    let want_whisper_gpu = !use_llm && !state.llm_translator.is_loaded();
-    let (transcriber, vad_path, _) = state.asr.get_or_load(want_whisper_gpu, active_now).await?;
-    cfg.vad_model_path = vad_path;
-
-    let translator: Option<Arc<dyn SubtitleTranslator>> = if needs_translator {
-        if use_llm {
-            if state.asr.uses_gpu() {
-                anyhow::bail!(
-                    "refusing to activate GPU LLM while Whisper currently owns the GPU; stop the active stream first"
-                );
-            }
-            let llm = state
-                .llm_translator
-                .get_or_load_model(q.llm_model.as_deref())
-                .await?;
-            Some(llm as Arc<dyn SubtitleTranslator>)
-        } else {
-            let nllb = state.nllb_translator.get_or_load().await?;
-            Some(nllb as Arc<dyn SubtitleTranslator>)
+    // Spawn model download / GPU initialization asynchronously so FFmpeg immediately begins
+    // streaming smooth video to VLC (zero HTTP timeout!) while on-screen subtitles show live `%`!
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = load_ai_bundle_for_stream(
+            state_bg,
+            needs_translator,
+            use_llm,
+            llm_model_override,
+            active_now,
+        )
+        .await;
+        if let Err(ref err) = res {
+            set_model_error(&format!("{err}"));
         }
-    } else {
-        None
-    };
+        let _ = tx.send(res);
+    });
 
-    Ok((cfg, transcriber, translator))
+    Ok((cfg, PipelineAiInit::Loading(rx)))
 }
 
 async fn stream_mp4_handler(
     State(state): State<AppState>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let (cfg, transcriber, translator) = match prepare_stream_config(&state, &q).await {
-        Ok(triple) => triple,
+    let (cfg, ai_init) = match prepare_stream_config(&state, &q).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::error!("failed to prepare stream pipeline: {err:#}");
             return (
@@ -778,7 +848,7 @@ async fn stream_mp4_handler(
         url: normalize_source_url(&q.url),
         realtime: q.realtime.unwrap_or(false),
     };
-    build_fmp4_response(source, cfg, transcriber, translator, Arc::clone(&state.activity)).await
+    build_fmp4_response(source, cfg, ai_init, Arc::clone(&state.activity)).await
 }
 
 async fn test_mp4_handler(
@@ -796,28 +866,35 @@ async fn test_mp4_handler(
     if let Some(d) = q.delay_ms {
         cfg.delay_ms = d;
     }
-    let want_gpu = !state.llm_translator.is_loaded();
-    let (transcriber, vad_path, _) = match state.asr.get_or_load(want_gpu, state.activity.active()).await {
-        Ok(t) => t,
-        Err(err) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("ASR error: {err:#}"))
-                .into_response();
+    let active_now = state.activity.active();
+    let state_bg = state.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = load_ai_bundle_for_stream(state_bg, false, false, None, active_now).await;
+        if let Err(ref err) = res {
+            set_model_error(&format!("{err}"));
         }
-    };
-    cfg.vad_model_path = vad_path;
+        let _ = tx.send(res);
+    });
 
     let source = SourceSpec::TestPattern {
         duration_secs: q.duration,
     };
-    build_fmp4_response(source, cfg, transcriber, None, Arc::clone(&state.activity)).await
+    build_fmp4_response(
+        source,
+        cfg,
+        PipelineAiInit::Loading(rx),
+        Arc::clone(&state.activity),
+    )
+    .await
 }
 
 async fn stream_mkv_handler(
     State(state): State<AppState>,
     Query(q): Query<StreamQuery>,
 ) -> Response {
-    let (cfg, transcriber, translator) = match prepare_stream_config(&state, &q).await {
-        Ok(triple) => triple,
+    let (cfg, ai_init) = match prepare_stream_config(&state, &q).await {
+        Ok(pair) => pair,
         Err(err) => {
             tracing::error!("failed to prepare stream pipeline: {err:#}");
             return (
@@ -832,7 +909,7 @@ async fn stream_mkv_handler(
         url: normalize_source_url(&q.url),
         realtime: q.realtime.unwrap_or(false),
     };
-    build_mkv_response(source, cfg, transcriber, translator, Arc::clone(&state.activity)).await
+    build_mkv_response(source, cfg, ai_init, Arc::clone(&state.activity)).await
 }
 
 async fn test_mkv_handler(
@@ -850,30 +927,36 @@ async fn test_mkv_handler(
     if let Some(d) = q.delay_ms {
         cfg.delay_ms = d;
     }
-    let want_gpu = !state.llm_translator.is_loaded();
-    let (transcriber, vad_path, _) = match state.asr.get_or_load(want_gpu, state.activity.active()).await {
-        Ok(t) => t,
-        Err(err) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("ASR error: {err:#}"))
-                .into_response();
+    let active_now = state.activity.active();
+    let state_bg = state.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = load_ai_bundle_for_stream(state_bg, false, false, None, active_now).await;
+        if let Err(ref err) = res {
+            set_model_error(&format!("{err}"));
         }
-    };
-    cfg.vad_model_path = vad_path;
+        let _ = tx.send(res);
+    });
 
     let source = SourceSpec::TestPattern {
         duration_secs: q.duration,
     };
-    build_mkv_response(source, cfg, transcriber, None, Arc::clone(&state.activity)).await
+    build_mkv_response(
+        source,
+        cfg,
+        PipelineAiInit::Loading(rx),
+        Arc::clone(&state.activity),
+    )
+    .await
 }
 
 async fn build_fmp4_response(
     source: SourceSpec,
     cfg: PipelineConfig,
-    transcriber: Arc<dyn Transcriber>,
-    translator: Option<Arc<dyn SubtitleTranslator>>,
+    ai_init: PipelineAiInit,
     activity: Arc<ActivityTracker>,
 ) -> Response {
-    match start_fmp4_proxy(source, cfg, transcriber, translator).await {
+    match start_fmp4_proxy(source, cfg, ai_init).await {
         Ok(rx) => {
             let stream = LeasedStream::new(ReceiverStream::new(rx), activity);
             let body = Body::from_stream(stream);
@@ -894,11 +977,10 @@ async fn build_fmp4_response(
 async fn build_mkv_response(
     source: SourceSpec,
     cfg: PipelineConfig,
-    transcriber: Arc<dyn Transcriber>,
-    translator: Option<Arc<dyn SubtitleTranslator>>,
+    ai_init: PipelineAiInit,
     activity: Arc<ActivityTracker>,
 ) -> Response {
-    match start_mkv_proxy(source, cfg, transcriber, translator).await {
+    match start_mkv_proxy(source, cfg, ai_init).await {
         Ok(rx) => {
             let stream = LeasedStream::new(ReceiverStream::new(rx), activity);
             let body = Body::from_stream(stream);

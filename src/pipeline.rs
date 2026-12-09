@@ -8,7 +8,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::ebml::{
     BufferedCluster, ID_CLUSTER, ID_EBML, ID_INFO, ID_SEEK_HEAD, ID_SEGMENT, ID_TRACKS, ID_VOID,
@@ -79,13 +79,26 @@ struct MultiTrackCue {
     clear_after: bool,
 }
 
+/// Ready-to-run AI models for a stream, supplied either immediately (already loaded in RAM)
+/// or asynchronously via `oneshot` while FFmpeg streams live video + on-screen `%` download progress.
+pub struct LoadedAiBundle {
+    pub transcriber: Arc<dyn Transcriber>,
+    pub vad_model_path: Option<PathBuf>,
+    pub translator: Option<Arc<dyn SubtitleTranslator>>,
+}
+
+pub enum PipelineAiInit {
+    #[allow(dead_code)]
+    Ready(LoadedAiBundle),
+    Loading(oneshot::Receiver<Result<LoadedAiBundle>>),
+}
+
 /// Start the FFmpeg dual-output + Rust delay-buffer + live subtitle injection pipeline.
 /// Returns a receiver yielding live Matroska (`.mkv`) byte chunks for HTTP streaming to VLC.
 pub async fn start_mkv_proxy(
     source: SourceSpec,
     config: PipelineConfig,
-    transcriber: Arc<dyn Transcriber>,
-    translator: Option<Arc<dyn SubtitleTranslator>>,
+    ai_init: PipelineAiInit,
 ) -> Result<mpsc::Receiver<Result<Bytes>>> {
     let audio_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -197,15 +210,14 @@ pub async fn start_mkv_proxy(
     let cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>> = Arc::new(Mutex::new(VecDeque::new()));
     let (tx, rx) = mpsc::channel::<Result<Bytes>>(32);
 
-    // Task 1: Audio tee reader + VAD segmenter + ASR + sentence accumulator + NLLB translator worker
+    // Task 1: Audio tee reader + VAD segmenter + ASR + sentence accumulator + NLLB/LLM translator worker
     let audio_cues = Arc::clone(&cue_queue);
     let audio_cfg = config.clone();
     let audio_task = tokio::spawn(async move {
         if let Err(err) = run_audio_worker(
             audio_listener,
             audio_cfg,
-            transcriber,
-            translator,
+            ai_init,
             audio_cues,
             false,
         )
@@ -231,14 +243,75 @@ pub async fn start_mkv_proxy(
 
 async fn run_audio_worker(
     listener: TcpListener,
-    config: PipelineConfig,
-    transcriber: Arc<dyn Transcriber>,
-    translator: Option<Arc<dyn SubtitleTranslator>>,
+    mut config: PipelineConfig,
+    ai_init: PipelineAiInit,
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     slice_for_fast_switch: bool,
 ) -> Result<()> {
     let (mut socket, _) = listener.accept().await?;
     tracing::debug!("ffmpeg connected to local PCM audio tee");
+
+    // If AI models are still downloading or loading into GPU/CPU in the background, drain
+    // FFmpeg's live PCM pipe continuously so video plays at 1.0x with zero stall/timeout while
+    // VLC shows live `%` download progress on screen — then anchor the exact sample offset!
+    let mut initial_samples_drained: u64 = 0;
+    let bundle = match ai_init {
+        PipelineAiInit::Ready(ready) => ready,
+        PipelineAiInit::Loading(mut rx) => {
+            let mut drain_buf = vec![0u8; STEP_SAMPLES * 4];
+            let mut total_bytes_drained: u64 = 0;
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut rx => {
+                        match res {
+                            Ok(Ok(ready)) => {
+                                let rem = ((4 - (total_bytes_drained % 4)) % 4) as usize;
+                                if rem > 0 {
+                                    let mut align = [0u8; 4];
+                                    if socket.read_exact(&mut align[..rem]).await.is_err() {
+                                        return Ok(());
+                                    }
+                                    total_bytes_drained += rem as u64;
+                                }
+                                initial_samples_drained = total_bytes_drained / 4;
+                                tracing::info!(
+                                    skipped_ms = initial_samples_drained * 1000 / 16_000,
+                                    "AI models finished loading; engaging live synchronized subtitles"
+                                );
+                                break ready;
+                            }
+                            Ok(Err(err)) => {
+                                tracing::error!("background AI model setup failed: {err:#}");
+                                crate::models::set_model_error(&format!("{err}"));
+                                // Continue draining PCM until stream ends so VLC video playback never stalls.
+                                while let Ok(n) = socket.read(&mut drain_buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                }
+                                return Ok(());
+                            }
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                    read_res = socket.read(&mut drain_buf) => {
+                        let n = read_res?;
+                        if n == 0 {
+                            return Ok(());
+                        }
+                        total_bytes_drained += n as u64;
+                    }
+                }
+            }
+        }
+    };
+
+    let transcriber = bundle.transcriber;
+    let translator = bundle.translator;
+    if bundle.vad_model_path.is_some() {
+        config.vad_model_path = bundle.vad_model_path;
+    }
 
     let tracks = config.effective_tracks();
     let track_targets: Vec<Option<String>> = tracks.iter().map(|t| t.target_lang.clone()).collect();
@@ -277,7 +350,8 @@ async fn run_audio_worker(
         Some(vad_path) => {
             let vad_cfg = VadConfig::for_delay_ms(config.delay_ms);
             match SileroVadSegmenter::new(vad_path, vad_cfg) {
-                Ok(seg) => {
+                Ok(mut seg) => {
+                    seg.set_initial_samples(initial_samples_drained);
                     tracing::info!(
                         delay_ms = config.delay_ms,
                         src_lang = ?config.src_lang.as_deref().unwrap_or("auto"),
@@ -298,7 +372,7 @@ async fn run_audio_worker(
     if let Some(ref mut segmenter) = vad {
         let bytes_per_step = STEP_SAMPLES * 4;
         let mut raw_buf = vec![0u8; bytes_per_step];
-        let mut total_samples_seen: u64 = 0;
+        let mut total_samples_seen: u64 = initial_samples_drained;
 
         loop {
             let mut filled = 0usize;
@@ -376,7 +450,7 @@ async fn run_audio_worker(
     let samples_per_chunk = (16_000 * chunk_ms / 1000) as usize;
     let bytes_per_chunk = samples_per_chunk * 4; // f32le = 4 bytes/sample
     let mut raw_buf = vec![0u8; bytes_per_chunk];
-    let mut total_samples_read: u64 = 0;
+    let mut total_samples_read: u64 = initial_samples_drained;
 
     loop {
         let mut filled = 0usize;
@@ -595,6 +669,7 @@ async fn run_mkv_delay_loop(
     }
 
     // 3. Stream Segment child elements
+    let mut last_mkv_banner_ts_ms: Option<u64> = None;
     while let Some((id, size_opt)) = read_header_async(&mut reader).await? {
         let Some(size) = size_opt else {
             bail!("unsupported unknown-size child element 0x{id:08x} inside Segment");
@@ -647,7 +722,7 @@ async fn run_mkv_delay_loop(
                     let next_ts = delay_queue.front().unwrap().ts_ms;
                     let multi_cues =
                         take_multi_cues_before(&cue_queue, base, oldest.ts_ms, next_ts).await;
-                    let cues: Vec<SubtitleCue> = multi_cues
+                    let mut cues: Vec<SubtitleCue> = multi_cues
                         .into_iter()
                         .map(|mc| SubtitleCue {
                             start_ms: mc.start_ms,
@@ -655,6 +730,21 @@ async fn run_mkv_delay_loop(
                             text: mc.texts.into_iter().next().unwrap_or_default(),
                         })
                         .collect();
+                    if cues.is_empty() {
+                        if let Some(banner) = crate::models::current_on_screen_banner() {
+                            let due = last_mkv_banner_ts_ms
+                                .map(|prev| oldest.ts_ms >= prev.saturating_add(950))
+                                .unwrap_or(true);
+                            if due {
+                                last_mkv_banner_ts_ms = Some(oldest.ts_ms);
+                                cues.push(SubtitleCue {
+                                    start_ms: oldest.ts_ms,
+                                    duration_ms: 1000,
+                                    text: banner,
+                                });
+                            }
+                        }
+                    }
                     let out = oldest.into_bytes_with_subtitles(
                         sub_track_num,
                         timestamp_scale_ns,
@@ -760,8 +850,7 @@ async fn take_multi_cues_before(
 pub async fn start_fmp4_proxy(
     source: SourceSpec,
     config: PipelineConfig,
-    transcriber: Arc<dyn Transcriber>,
-    translator: Option<Arc<dyn SubtitleTranslator>>,
+    ai_init: PipelineAiInit,
 ) -> Result<mpsc::Receiver<Result<Bytes>>> {
     let audio_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -944,8 +1033,7 @@ pub async fn start_fmp4_proxy(
         if let Err(err) = run_audio_worker(
             audio_listener,
             audio_cfg,
-            transcriber,
-            translator,
+            ai_init,
             audio_cues,
             true,
         )
@@ -1345,37 +1433,61 @@ async fn emit_fmp4_fragment_with_cues(
     tx: &mpsc::Sender<Result<Bytes>>,
 ) -> bool {
     let mut cues = take_multi_cues_before(cue_queue, base_ts_ms, frag.ts_ms, next_ts_ms).await;
+    let progress_banner = crate::models::current_on_screen_banner();
 
     // On the very first media fragment, if no speech has occurred yet (e.g., live TV music bumper),
-    // emit a brief startup cue on every subtitle track so all tracks initialize cleanly at t=0.
+    // emit either the live AI download/setup banner or a brief startup cue on every subtitle track.
     if !sub_track_ids.is_empty()
         && track_cursors.iter().all(|&c| c == 0)
         && cues.is_empty()
     {
-        let startup_texts: Vec<String> = track_names
-            .iter()
-            .map(|name| format!("{name} ready..."))
-            .collect();
-        cues.push(MultiTrackCue {
-            start_ms: frag.ts_ms,
-            duration_ms: 800,
-            texts: startup_texts,
-            clear_after: true,
-        });
+        if let Some(banner) = progress_banner {
+            cues.push(MultiTrackCue {
+                start_ms: frag.ts_ms,
+                duration_ms: 950,
+                texts: vec![banner; track_names.len()],
+                clear_after: true,
+            });
+        } else {
+            let startup_texts: Vec<String> = track_names
+                .iter()
+                .map(|name| format!("{name} ready..."))
+                .collect();
+            cues.push(MultiTrackCue {
+                start_ms: frag.ts_ms,
+                duration_ms: 800,
+                texts: startup_texts,
+                clear_after: true,
+            });
+        }
     } else if cues.is_empty() {
-        // Keep EVERY subtitle track continuously clocked within <= 1s during silence
-        // so switching languages in VLC's Subtitles menu works instantaneously at any moment.
-        for i in 0..sub_track_ids.len() {
-            if frag.ts_ms >= track_cursors[i].saturating_add(1000) {
-                if let Some(keepalive) = build_tx3g_keepalive_fragment(
-                    sub_track_ids[i],
-                    *seq_num,
-                    frag.ts_ms,
-                    &mut track_cursors[i],
-                ) {
-                    *seq_num = seq_num.wrapping_add(1);
-                    if tx.send(Ok(Bytes::from(keepalive))).await.is_err() {
-                        return false;
+        // While an AI model is downloading or loading into GPU/CPU on first use, stream live `%`
+        // progress subtitles directly onto the VLC video every ~1 s; otherwise emit silent keepalives.
+        let max_cursor = track_cursors.iter().copied().max().unwrap_or(0);
+        if let Some(banner) = progress_banner {
+            if !sub_track_ids.is_empty() && frag.ts_ms >= max_cursor.saturating_add(950) {
+                cues.push(MultiTrackCue {
+                    start_ms: frag.ts_ms,
+                    duration_ms: 950,
+                    texts: vec![banner; sub_track_ids.len()],
+                    clear_after: true,
+                });
+            }
+        } else {
+            // Keep EVERY subtitle track continuously clocked within <= 1s during silence
+            // so switching languages in VLC's Subtitles menu works instantaneously at any moment.
+            for i in 0..sub_track_ids.len() {
+                if frag.ts_ms >= track_cursors[i].saturating_add(1000) {
+                    if let Some(keepalive) = build_tx3g_keepalive_fragment(
+                        sub_track_ids[i],
+                        *seq_num,
+                        frag.ts_ms,
+                        &mut track_cursors[i],
+                    ) {
+                        *seq_num = seq_num.wrapping_add(1);
+                        if tx.send(Ok(Bytes::from(keepalive))).await.is_err() {
+                            return false;
+                        }
                     }
                 }
             }

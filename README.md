@@ -37,7 +37,10 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
 3. Pick your subtitle tracks (e.g. `orig,en,tr,es`) and translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
 4. Switch languages anytime from VLC's native **Subtitles → Sub Track** menu.
 
-> **Zero Idle Footprint (`--service` mode):** Installing registers a tiny per-user login helper (`LaunchAgent` on macOS, windowless `HKCU\...\Run` launcher on Windows, `systemd --user` / XDG Autostart on Linux) that idles at **~11 MB RAM, 0% CPU, and 0 MB GPU**. AI models load on demand only when VLC starts a subtitled stream, automatically switch Whisper between GPU and CPU to maintain Single-GPU-Owner safety, and **unload back to ~11 MB RAM** 3 minutes after playback ends. If `ffmpeg` is not installed on the machine, the installer automatically downloads a standalone static `ffmpeg` binary.
+> **Smart 2-Stage AI Model Download & Live Progress (`v1.1`):**
+> 1. **During Install (`--install` / `.dmg` / `.exe` / `.deb`):** The installer pre-downloads `ffmpeg` (if missing) and the lightweight **Core Speech AI** (`Silero VAD` + `Whisper small`, `~182 MB`) with a **live `% + MB/s` progress bar** (macOS `.dmg` and Windows Setup `.exe` also offer a 1-click *Full Offline Preload* option).
+> 2. **Inside VLC (Zero Timeout, Live On-Screen `%`):** Larger translation models (**`TranslateGemma-4B` `~2.3 GB`** or **`NLLB-200` `~616 MB`**) show `[Ready - Cached]` vs `[auto-download on 1st use]` badges right inside the VLC Extension dropdown. On first use, **your video starts playing immediately with zero timeout** while a live subtitle on the video screen displays `[AI Setup] Downloading TranslateGemma-4B: 42% (985 / 2350 MB @ 28.4 MB/s)` until live translated subtitles automatically take over.
+> 3. **Zero Idle Footprint (`--service` mode):** Idles at **~11 MB RAM, 0% CPU, and 0 MB GPU**, dynamically switches Whisper between GPU and CPU for Single-GPU-Owner safety, and **unloads all AI models back to ~11 MB RAM** 3 minutes after playback ends.
 
 ### Clean Uninstall
 
