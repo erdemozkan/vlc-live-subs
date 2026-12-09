@@ -15,17 +15,17 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
 - **macOS (11 Big Sur → 15 Sequoia+, Apple Silicon & Intel):**
   - Open **`vlc-live-subs-macos-arm64.dmg`** (or `x86_64.dmg`) from Releases and double-click **`Install VLC Live Subtitles.app`**, **or** run:
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/OWNER/vlc-live-subs/main/packaging/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
 - **Windows (Windows 10 & Windows 11, 64-bit — Zero Admin Required):**
   - Run **`vlc-live-subs-windows-x86_64-setup.exe`** from Releases, **or** run in PowerShell:
     ```powershell
-    irm https://raw.githubusercontent.com/OWNER/vlc-live-subs/main/packaging/install.ps1 | iex
+    irm https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.ps1 | iex
     ```
 - **Linux (Ubuntu, Debian, Fedora, Arch, Mint — Native, Snap & Flatpak VLC):**
   - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.0.0_amd64.deb`), **or** install per-user on any distro:
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/OWNER/vlc-live-subs/main/packaging/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
 
 ### How to Use Inside VLC
