@@ -390,7 +390,7 @@ impl Default for InstallOptions {
 /// 4. Installs the VLC Lua Extension (`live_subs.lua`)
 /// 5. Registers & starts the zero-RAM on-demand login background service and verifies `/health`
 pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<()> {
-    println!("=== Installing VLC Live AI Subtitles (v1.1) ===");
+    println!("=== Installing VLC Live AI Subtitles (v{}) ===", env!("CARGO_PKG_VERSION"));
     println!("This setup configures your VLC Extension, background AI helper, FFmpeg, and Core Speech AI.\n");
 
     configure_installer_progress(
