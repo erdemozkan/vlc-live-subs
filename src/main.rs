@@ -24,15 +24,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use clap::Parser;
 use tokio_stream::Stream;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing_subscriber::EnvFilter;
 
@@ -344,25 +345,59 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// RAII wrapper around the HTTP response body stream so `active_streams` decrements automatically
-/// the instant VLC stops playback or closes the connection.
-struct LeasedStream<S> {
-    inner: S,
+/// Most streams the service runs at once. Each one holds Whisper, ffmpeg and a delay buffer, so a
+/// few is plenty for one person; more requests get `503` instead of exhausting RAM or the GPU.
+const MAX_CONCURRENT_STREAMS: usize = 3;
+/// Longest subtitle delay a request may ask for. The delay is buffered video, so it bounds RAM.
+const MAX_DELAY_MS: u64 = 60_000;
+/// Longest `/test.*` pattern a request may ask for, in seconds.
+const MAX_TEST_DURATION_SECS: u64 = 3_600;
+
+/// One running stream. It is taken when the request arrives, before any model or GPU decision,
+/// so every later stream sees it in `active_streams`; it is given back when the response body is
+/// dropped (VLC stops or disconnects) or when setup fails.
+struct StreamLease {
     tracker: Arc<ActivityTracker>,
+    _permit: OwnedSemaphorePermit,
 }
 
-impl<S> LeasedStream<S> {
-    fn new(inner: S, tracker: Arc<ActivityTracker>) -> Self {
-        tracker.active_streams.fetch_add(1, Ordering::AcqRel);
-        tracker.touch();
-        Self { inner, tracker }
+impl StreamLease {
+    fn acquire(state: &AppState) -> Result<Self, Response> {
+        let permit = Arc::clone(&state.stream_slots).try_acquire_owned().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("busy: at most {MAX_CONCURRENT_STREAMS} streams can run at once; stop one first"),
+            )
+                .into_response()
+        })?;
+        state.activity.active_streams.fetch_add(1, Ordering::AcqRel);
+        state.activity.touch();
+        Ok(Self { tracker: Arc::clone(&state.activity), _permit: permit })
+    }
+
+    /// Streams running besides this one.
+    fn others(&self) -> usize {
+        self.tracker.active().saturating_sub(1)
     }
 }
 
-impl<S> Drop for LeasedStream<S> {
+impl Drop for StreamLease {
     fn drop(&mut self) {
         self.tracker.active_streams.fetch_sub(1, Ordering::AcqRel);
         self.tracker.touch();
+    }
+}
+
+/// The HTTP response body stream, holding its `StreamLease` until VLC stops playback or closes
+/// the connection.
+struct LeasedStream<S> {
+    inner: S,
+    _lease: StreamLease,
+}
+
+impl<S> LeasedStream<S> {
+    fn new(inner: S, lease: StreamLease) -> Self {
+        Self { inner, _lease: lease }
     }
 }
 
@@ -382,6 +417,10 @@ struct AppState {
     nllb_translator: Arc<LazyTranslator>,
     llm_translator: Arc<LazyLlmTranslator>,
     activity: Arc<ActivityTracker>,
+    stream_slots: Arc<Semaphore>,
+    /// Model loading for new streams runs one at a time, so two streams never both decide
+    /// who owns the GPU from the same stale picture.
+    load_lock: Arc<AsyncMutex<()>>,
     default_translator_kind: String,
     service_mode: bool,
     backend_name: &'static str,
@@ -565,7 +604,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         base_config: PipelineConfig {
             ffmpeg_bin: initial_ffmpeg.clone().unwrap_or_else(|| cli.ffmpeg.clone()),
-            delay_ms: cli.delay_ms,
+            delay_ms: cli.delay_ms.min(MAX_DELAY_MS),
             audio_chunk_ms: cli.chunk_ms,
             src_lang: default_src_lang,
             subtitle_tracks: default_tracks,
@@ -576,6 +615,8 @@ async fn main() -> Result<()> {
         nllb_translator,
         llm_translator,
         activity,
+        stream_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
+        load_lock: Arc::new(AsyncMutex::new(())),
         default_translator_kind,
         service_mode: cli.service,
         backend_name,
@@ -589,6 +630,7 @@ async fn main() -> Result<()> {
         .route("/test.mp4", get(test_mp4_handler))
         .route("/stream.mkv", get(stream_mkv_handler))
         .route("/test.mkv", get(test_mkv_handler))
+        .layer(middleware::from_fn(local_client_guard))
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], cli.port));
@@ -718,6 +760,7 @@ async fn load_ai_bundle_for_stream(
     llm_model_override: Option<String>,
     active_before_start: usize,
 ) -> Result<LoadedAiBundle> {
+    let _one_at_a_time = state.load_lock.clone().lock_owned().await;
     // Dynamic Single-GPU-Owner switching:
     // - When LLM is requested, Whisper runs on CPU (`want_whisper_gpu = false`) so `wgpu` owns GPU exclusively.
     // - When NLLB is requested (and no other stream is active), unload any idle GPU LLM first so Whisper can use GPU!
@@ -737,11 +780,25 @@ async fn load_ai_bundle_for_stream(
                     "refusing to activate GPU LLM while Whisper currently owns the GPU; stop the active stream first"
                 );
             }
-            let llm = state
+            match state
                 .llm_translator
-                .get_or_load_model(llm_model_override.as_deref())
-                .await?;
-            Some(llm as Arc<dyn SubtitleTranslator>)
+                .get_or_load_model(llm_model_override.as_deref(), active_before_start)
+                .await
+            {
+                Ok(llm) => Some(llm as Arc<dyn SubtitleTranslator>),
+                Err(err) => {
+                    // No usable GPU, not enough memory, or another stream holds a different
+                    // model: translate with NLLB on the CPU rather than show no subtitles.
+                    tracing::warn!("LLM translator unavailable, using NLLB instead: {err:#}");
+                    let nllb = state.nllb_translator.get_or_load().await?;
+                    set_model_error(&format!("LLM unavailable, using NLLB: {err}"));
+                    return Ok(LoadedAiBundle {
+                        transcriber,
+                        vad_model_path: vad_path,
+                        translator: Some(nllb as Arc<dyn SubtitleTranslator>),
+                    });
+                }
+            }
         } else {
             let nllb = state.nllb_translator.get_or_load().await?;
             Some(nllb as Arc<dyn SubtitleTranslator>)
@@ -761,13 +818,14 @@ async fn load_ai_bundle_for_stream(
 async fn prepare_stream_config(
     state: &AppState,
     q: &StreamQuery,
+    others_active: usize,
 ) -> Result<(PipelineConfig, PipelineAiInit)> {
     state.activity.touch();
     let mut cfg = state.base_config.clone();
     cfg.ffmpeg_bin = resolve_ffmpeg_for_stream(state).await?;
 
     if let Some(d) = q.delay_ms {
-        cfg.delay_ms = d;
+        cfg.delay_ms = d.min(MAX_DELAY_MS);
     }
     if let Some(ref src) = q.src_lang {
         cfg.src_lang = to_whisper_code(src);
@@ -803,7 +861,7 @@ async fn prepare_stream_config(
         .as_deref()
         .unwrap_or(&state.default_translator_kind);
     let use_llm = needs_translator && kind.eq_ignore_ascii_case("llm");
-    let active_now = state.activity.active();
+    let active_now = others_active;
     let llm_model_override = q.llm_model.clone();
     let state_bg = state.clone();
 
@@ -828,11 +886,31 @@ async fn prepare_stream_config(
     Ok((cfg, PipelineAiInit::Loading(rx)))
 }
 
-async fn stream_mp4_handler(
-    State(state): State<AppState>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    let (cfg, ai_init) = match prepare_stream_config(&state, &q).await {
+/// Check a stream request before anything starts: a source VLC can play, and a built-in LLM name.
+fn validate_stream_query(q: &StreamQuery) -> Result<String, Response> {
+    let url = validate_source_url(&q.url).map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
+    if let Some(ref m) = q.llm_model {
+        if !m.trim().is_empty() && !models::is_llm_alias(m) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "llm_model must be a built-in model name (gemma3-1b, gemma3-4b, translategemma-4b, qwen2.5-3b, qwen3-4b)",
+            )
+                .into_response());
+        }
+    }
+    Ok(url)
+}
+
+async fn start_url_stream(state: AppState, q: StreamQuery, mkv: bool) -> Response {
+    let url = match validate_stream_query(&q) {
+        Ok(url) => url,
+        Err(resp) => return resp,
+    };
+    let lease = match StreamLease::acquire(&state) {
+        Ok(lease) => lease,
+        Err(resp) => return resp,
+    };
+    let (cfg, ai_init) = match prepare_stream_config(&state, &q, lease.others()).await {
         Ok(pair) => pair,
         Err(err) => {
             tracing::error!("failed to prepare stream pipeline: {err:#}");
@@ -845,16 +923,21 @@ async fn stream_mp4_handler(
     };
 
     let source = SourceSpec::Url {
-        url: normalize_source_url(&q.url),
+        url,
         realtime: q.realtime.unwrap_or(false),
     };
-    build_fmp4_response(source, cfg, ai_init, Arc::clone(&state.activity)).await
+    if mkv {
+        build_mkv_response(source, cfg, ai_init, lease).await
+    } else {
+        build_fmp4_response(source, cfg, ai_init, lease).await
+    }
 }
 
-async fn test_mp4_handler(
-    State(state): State<AppState>,
-    Query(q): Query<TestQuery>,
-) -> Response {
+async fn start_test_stream(state: AppState, q: TestQuery, mkv: bool) -> Response {
+    let lease = match StreamLease::acquire(&state) {
+        Ok(lease) => lease,
+        Err(resp) => return resp,
+    };
     let mut cfg = state.base_config.clone();
     match resolve_ffmpeg_for_stream(&state).await {
         Ok(ff) => cfg.ffmpeg_bin = ff,
@@ -864,13 +947,13 @@ async fn test_mp4_handler(
         }
     }
     if let Some(d) = q.delay_ms {
-        cfg.delay_ms = d;
+        cfg.delay_ms = d.min(MAX_DELAY_MS);
     }
-    let active_now = state.activity.active();
+    let others = lease.others();
     let state_bg = state.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let res = load_ai_bundle_for_stream(state_bg, false, false, None, active_now).await;
+        let res = load_ai_bundle_for_stream(state_bg, false, false, None, others).await;
         if let Err(ref err) = res {
             set_model_error(&format!("{err}"));
         }
@@ -878,87 +961,41 @@ async fn test_mp4_handler(
     });
 
     let source = SourceSpec::TestPattern {
-        duration_secs: q.duration,
+        duration_secs: Some(q.duration.unwrap_or(MAX_TEST_DURATION_SECS).clamp(1, MAX_TEST_DURATION_SECS)),
     };
-    build_fmp4_response(
-        source,
-        cfg,
-        PipelineAiInit::Loading(rx),
-        Arc::clone(&state.activity),
-    )
-    .await
+    let ai_init = PipelineAiInit::Loading(rx);
+    if mkv {
+        build_mkv_response(source, cfg, ai_init, lease).await
+    } else {
+        build_fmp4_response(source, cfg, ai_init, lease).await
+    }
 }
 
-async fn stream_mkv_handler(
-    State(state): State<AppState>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    let (cfg, ai_init) = match prepare_stream_config(&state, &q).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            tracing::error!("failed to prepare stream pipeline: {err:#}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("pipeline error: {err:#}"),
-            )
-                .into_response();
-        }
-    };
-
-    let source = SourceSpec::Url {
-        url: normalize_source_url(&q.url),
-        realtime: q.realtime.unwrap_or(false),
-    };
-    build_mkv_response(source, cfg, ai_init, Arc::clone(&state.activity)).await
+async fn stream_mp4_handler(State(state): State<AppState>, Query(q): Query<StreamQuery>) -> Response {
+    start_url_stream(state, q, false).await
 }
 
-async fn test_mkv_handler(
-    State(state): State<AppState>,
-    Query(q): Query<TestQuery>,
-) -> Response {
-    let mut cfg = state.base_config.clone();
-    match resolve_ffmpeg_for_stream(&state).await {
-        Ok(ff) => cfg.ffmpeg_bin = ff,
-        Err(err) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("ffmpeg error: {err:#}"))
-                .into_response();
-        }
-    }
-    if let Some(d) = q.delay_ms {
-        cfg.delay_ms = d;
-    }
-    let active_now = state.activity.active();
-    let state_bg = state.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let res = load_ai_bundle_for_stream(state_bg, false, false, None, active_now).await;
-        if let Err(ref err) = res {
-            set_model_error(&format!("{err}"));
-        }
-        let _ = tx.send(res);
-    });
+async fn stream_mkv_handler(State(state): State<AppState>, Query(q): Query<StreamQuery>) -> Response {
+    start_url_stream(state, q, true).await
+}
 
-    let source = SourceSpec::TestPattern {
-        duration_secs: q.duration,
-    };
-    build_mkv_response(
-        source,
-        cfg,
-        PipelineAiInit::Loading(rx),
-        Arc::clone(&state.activity),
-    )
-    .await
+async fn test_mp4_handler(State(state): State<AppState>, Query(q): Query<TestQuery>) -> Response {
+    start_test_stream(state, q, false).await
+}
+
+async fn test_mkv_handler(State(state): State<AppState>, Query(q): Query<TestQuery>) -> Response {
+    start_test_stream(state, q, true).await
 }
 
 async fn build_fmp4_response(
     source: SourceSpec,
     cfg: PipelineConfig,
     ai_init: PipelineAiInit,
-    activity: Arc<ActivityTracker>,
+    lease: StreamLease,
 ) -> Response {
     match start_fmp4_proxy(source, cfg, ai_init).await {
         Ok(rx) => {
-            let stream = LeasedStream::new(ReceiverStream::new(rx), activity);
+            let stream = LeasedStream::new(ReceiverStream::new(rx), lease);
             let body = Body::from_stream(stream);
             Response::builder()
                 .status(StatusCode::OK)
@@ -978,11 +1015,11 @@ async fn build_mkv_response(
     source: SourceSpec,
     cfg: PipelineConfig,
     ai_init: PipelineAiInit,
-    activity: Arc<ActivityTracker>,
+    lease: StreamLease,
 ) -> Response {
     match start_mkv_proxy(source, cfg, ai_init).await {
         Ok(rx) => {
-            let stream = LeasedStream::new(ReceiverStream::new(rx), activity);
+            let stream = LeasedStream::new(ReceiverStream::new(rx), lease);
             let body = Body::from_stream(stream);
             Response::builder()
                 .status(StatusCode::OK)
@@ -1134,6 +1171,119 @@ async fn run_translator_benchmark(
     Ok(())
 }
 
+/// Accept only what VLC hands the extension for real media: an `http(s)://` stream, a
+/// `file://` URI or an absolute local path. Everything else (ffmpeg's `concat:`, `subfile:`,
+/// `tcp://…?listen`, `pipe:` and other protocols, relative paths) is refused, so a request can
+/// never make ffmpeg listen on a port, run a pipe, or splice files together.
+fn validate_source_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("url is required".to_string());
+    }
+    if raw.len() > 8192 || raw.chars().any(|c| c.is_control()) {
+        return Err("url is too long or contains control characters".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let host = raw
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("");
+        if host.is_empty() || host.contains('@') {
+            return Err("url must have a host and no user name or password".to_string());
+        }
+        return Ok(raw.to_string());
+    }
+    let local = if lower.starts_with("file://") {
+        normalize_source_url(raw)
+    } else if lower.contains("://") || (raw.contains(':') && !looks_like_windows_drive(raw)) {
+        return Err("only http://, https://, file:// or a local file path can be played".to_string());
+    } else {
+        raw.to_string()
+    };
+    if !std::path::Path::new(&local).is_absolute() {
+        return Err("a local file must be given as an absolute path".to_string());
+    }
+    if local.contains('|') {
+        return Err("local file path contains an unsupported character".to_string());
+    }
+    Ok(local)
+}
+
+fn looks_like_windows_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// The service only ever talks to VLC on this machine. Refuse anything a web page could send:
+/// - a `Host` other than 127.0.0.1 / localhost / [::1] (blocks DNS rebinding),
+/// - any `Origin` header, or `Sec-Fetch-Site` other than `none` (a page's fetch, form or `<video>`),
+/// - a non-local `Referer`,
+/// - a browser (`Mozilla/…` user agent) asking for a stream without typing it in.
+async fn local_client_guard(req: Request, next: Next) -> Response {
+    if let Err(why) = check_local_client(req.uri().path(), req.headers()) {
+        tracing::warn!(path = %req.uri().path(), "refused request: {why}");
+        return (StatusCode::FORBIDDEN, format!("forbidden: {why}")).into_response();
+    }
+    next.run(req).await
+}
+
+fn check_local_client(path: &str, h: &HeaderMap) -> Result<(), &'static str> {
+    let text = |name: header::HeaderName| h.get(name).and_then(|v| v.to_str().ok());
+    let host = text(header::HOST).ok_or("missing Host header")?;
+    if !is_loopback_authority(host) {
+        return Err("Host must be 127.0.0.1 or localhost");
+    }
+    if h.contains_key(header::ORIGIN) {
+        return Err("cross-origin requests are not accepted");
+    }
+    let fetch_site = h.get("sec-fetch-site").and_then(|v| v.to_str().ok());
+    if let Some(site) = fetch_site {
+        if !site.eq_ignore_ascii_case("none") {
+            return Err("requests from web pages are not accepted");
+        }
+    }
+    if let Some(referer) = text(header::REFERER) {
+        let authority = referer
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("");
+        if !is_loopback_authority(authority) {
+            return Err("requests from web pages are not accepted");
+        }
+    }
+    let is_stream = path != "/health" && path != "/languages";
+    let browser = text(header::USER_AGENT).is_some_and(|ua| ua.starts_with("Mozilla/"));
+    if is_stream && browser && fetch_site.is_none() {
+        return Err("browsers must open stream addresses directly");
+    }
+    Ok(())
+}
+
+/// `127.0.0.1`, `localhost` or `[::1]`, with or without a port.
+fn is_loopback_authority(authority: &str) -> bool {
+    let a = authority.trim().to_ascii_lowercase();
+    let host = if let Some(rest) = a.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, tail)) if tail.is_empty() || tail.strip_prefix(':').is_some_and(is_port) => {
+                return inner == "::1";
+            }
+            _ => return false,
+        }
+    } else {
+        match a.split_once(':') {
+            Some((h, port)) if is_port(port) => h.to_string(),
+            Some(_) => return false,
+            None => a.clone(),
+        }
+    };
+    host == "127.0.0.1" || host == "localhost"
+}
+
+fn is_port(p: &str) -> bool {
+    !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Convert `file:///...` URIs from VLC into local paths FFmpeg accepts cleanly across OSes.
 fn normalize_source_url(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("file://") {
@@ -1170,6 +1320,75 @@ fn percent_decode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_urls_allow_only_streams_and_local_files() {
+        assert!(validate_source_url("https://example.com/live/index.m3u8").is_ok());
+        assert!(validate_source_url("http://example.com/a.mp4").is_ok());
+        assert_eq!(validate_source_url("file:///tmp/a%20b.mp4").unwrap(), "/tmp/a b.mp4");
+        assert!(validate_source_url("/Users/me/Movies/clip.mkv").is_ok());
+        for bad in [
+            "concat:/etc/passwd|/etc/hosts",
+            "subfile:,start,0,end,10,:/etc/passwd",
+            "tcp://0.0.0.0:9999?listen=1",
+            "pipe:0",
+            "ftp://example.com/a.mp4",
+            "relative/clip.mp4",
+            "https://user:pw@example.com/a.m3u8",
+            "",
+        ] {
+            assert!(validate_source_url(bad).is_err(), "should refuse {bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_loopback_hosts_are_accepted() {
+        for ok in ["127.0.0.1", "127.0.0.1:8787", "localhost:8787", "LOCALHOST", "[::1]:8787", "[::1]"] {
+            assert!(is_loopback_authority(ok), "{ok}");
+        }
+        for bad in ["evil.com", "127.0.0.1.evil.com", "localhost.evil.com:8787", "[::2]:8787", "127.0.0.1:abc", "0.0.0.0:8787"] {
+            assert!(!is_loopback_authority(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn web_page_requests_are_refused() {
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        // VLC itself.
+        let vlc = headers(&[("host", "127.0.0.1:8787"), ("user-agent", "VLC/3.0.21 LibVLC/3.0.21")]);
+        assert!(check_local_client("/stream.mp4", &vlc).is_ok());
+        // DNS rebinding: a page on attacker.com that resolves to 127.0.0.1.
+        let rebind = headers(&[("host", "attacker.com:8787"), ("user-agent", "VLC/3.0.21")]);
+        assert!(check_local_client("/health", &rebind).is_err());
+        // A page's fetch() or form.
+        let fetch = headers(&[("host", "127.0.0.1:8787"), ("origin", "https://attacker.com")]);
+        assert!(check_local_client("/health", &fetch).is_err());
+        // A page's <video src=...> in a modern browser.
+        let video = headers(&[
+            ("host", "127.0.0.1:8787"),
+            ("user-agent", "Mozilla/5.0"),
+            ("sec-fetch-site", "cross-site"),
+        ]);
+        assert!(check_local_client("/stream.mp4", &video).is_err());
+        // An older browser without Sec-Fetch headers.
+        let old = headers(&[("host", "127.0.0.1:8787"), ("user-agent", "Mozilla/5.0")]);
+        assert!(check_local_client("/stream.mp4", &old).is_err());
+        let referer = headers(&[("host", "127.0.0.1:8787"), ("referer", "https://attacker.com/x")]);
+        assert!(check_local_client("/health", &referer).is_err());
+        // The person typing the address into their own browser.
+        let typed = headers(&[
+            ("host", "127.0.0.1:8787"),
+            ("user-agent", "Mozilla/5.0"),
+            ("sec-fetch-site", "none"),
+        ]);
+        assert!(check_local_client("/test.mp4", &typed).is_ok());
+    }
 
     #[test]
     fn parses_and_dedups_multi_track_spec() {

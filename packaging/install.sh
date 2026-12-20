@@ -6,14 +6,22 @@ set -eu
 REPO="${VLC_LIVE_SUBS_REPO:-erdemozkan/vlc-live-subs}"
 VERSION="${VLC_LIVE_SUBS_VERSION:-latest}"
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || pwd)"
-
-if [ -x "$SCRIPT_DIR/vlc-live-subs" ]; then
-    exec "$SCRIPT_DIR/vlc-live-subs" --install "$@"
-fi
-if [ -x "$SCRIPT_DIR/../target/release/vlc-live-subs" ]; then
-    exec "$SCRIPT_DIR/../target/release/vlc-live-subs" --install "$@"
-fi
+# Use a binary next to this script only when the script is a real file on disk (an extracted
+# release folder or a source checkout). When piped from curl, $0 is just "sh" and the current
+# folder must never be trusted.
+case "$0" in
+    *install.sh)
+        if [ -f "$0" ]; then
+            SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+            if [ -x "$SCRIPT_DIR/vlc-live-subs" ]; then
+                exec "$SCRIPT_DIR/vlc-live-subs" --install "$@"
+            fi
+            if [ -x "$SCRIPT_DIR/../target/release/vlc-live-subs" ]; then
+                exec "$SCRIPT_DIR/../target/release/vlc-live-subs" --install "$@"
+            fi
+        fi
+        ;;
+esac
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -38,17 +46,39 @@ esac
 
 ASSET="vlc-live-subs-${PLATFORM}-${ARCH_TAG}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
-    URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+    BASE="https://github.com/${REPO}/releases/latest/download"
 else
-    URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
+    BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256="sha256sum"
+elif command -v shasum >/dev/null 2>&1; then
+    SHA256="shasum -a 256"
+else
+    echo "Error: need sha256sum or shasum to verify the download." >&2
+    exit 1
 fi
 
 TMP_DIR="$(mktemp -d)"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT INT TERM
 
-echo "Downloading ${URL} ..."
-curl -fL --retry 3 -o "$TMP_DIR/$ASSET" "$URL"
+echo "Downloading ${BASE}/${ASSET} ..."
+if ! curl -fL --proto '=https' --tlsv1.2 --retry 3 -o "$TMP_DIR/$ASSET" "$BASE/$ASSET"; then
+    echo "Error: no ${PLATFORM}-${ARCH_TAG} build in this release. See https://github.com/${REPO}#build-from-source--package-installers" >&2
+    exit 1
+fi
+curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$TMP_DIR/SHA256SUMS" "$BASE/SHA256SUMS"
+
+EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1 }' "$TMP_DIR/SHA256SUMS")"
+ACTUAL="$(cd "$TMP_DIR" && $SHA256 "$ASSET" | awk '{ print $1 }')"
+if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "Error: checksum mismatch for $ASSET; refusing to install." >&2
+    exit 1
+fi
+echo "Checksum verified."
+
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
 chmod +x "$TMP_DIR/vlc-live-subs"
 "$TMP_DIR/vlc-live-subs" --install "$@"

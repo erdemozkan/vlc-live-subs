@@ -256,12 +256,16 @@ impl LazyLlmTranslator {
     }
 
     pub async fn get_or_load(&self) -> Result<Arc<WgpuLlmTranslator>> {
-        self.get_or_load_model(None).await
+        self.get_or_load_model(None, 0).await
     }
 
+    /// Load the requested model, or reuse it if it is already loaded. `others_active` is how many
+    /// other streams are running: while any is, switching to a different model is refused, since
+    /// the other stream still holds the old one and both would sit in GPU memory at once.
     pub async fn get_or_load_model(
         &self,
         model_override: Option<&str>,
+        others_active: usize,
     ) -> Result<Arc<WgpuLlmTranslator>> {
         let requested = model_override
             .map(str::trim)
@@ -272,6 +276,11 @@ impl LazyLlmTranslator {
         if let Some((ref cur_spec, ref existing)) = *guard {
             if *cur_spec == requested {
                 return Ok(Arc::clone(existing));
+            }
+            if others_active > 0 {
+                bail!(
+                    "another stream is using the {cur_spec} translator; stop it first, or pick the same model"
+                );
             }
             tracing::info!(
                 from = %cur_spec,
@@ -368,10 +377,49 @@ fn detect_total_ram_mb() -> Option<u64> {
         }
         return None;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        return windows_memory_mb().map(|(total, _)| total);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
+}
+
+/// Total and available physical memory in MiB from `GlobalMemoryStatusEx`.
+#[cfg(windows)]
+fn windows_memory_mb() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a properly sized, initialised MEMORYSTATUSEX with `dwLength` set.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0).then(|| (status.ull_total_phys / 1_048_576, status.ull_avail_phys / 1_048_576))
 }
 
 fn detect_available_ram_mb() -> Option<u64> {
@@ -413,7 +461,11 @@ fn detect_available_ram_mb() -> Option<u64> {
         }
         return None;
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        return windows_memory_mb().map(|(_, avail)| avail);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }

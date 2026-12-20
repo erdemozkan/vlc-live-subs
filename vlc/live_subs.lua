@@ -1,4 +1,4 @@
--- Live AI Subtitles — VLC Extension (v1.1.0)
+-- Live AI Subtitles — VLC Extension (v1.2.0)
 -- Talks to the local on-demand `vlc-live-subs` background service (Whisper + Silero VAD +
 -- NLLB-200 / TranslateGemma-4B wgpu). Injects multiple synced tx3g subtitle tracks directly
 -- into VLC's native Subtitles -> Sub Track menu with non-blocking model downloads & live % on video.
@@ -59,7 +59,7 @@ local SRC_LANGS = {
 function descriptor()
     return {
         title = "Live AI Subtitles",
-        version = "1.1.0",
+        version = "1.2.0",
         author = "vlc-live-subs",
         shortdesc = "Live multilingual AI subtitles (TranslateGemma-4B & NLLB-200)",
         description = "On-demand live multilingual subtitles injected natively into VLC's Subtitles -> Sub Track menu.",

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -93,6 +93,170 @@ pub enum PipelineAiInit {
     Loading(oneshot::Receiver<Result<LoadedAiBundle>>),
 }
 
+/// Aborts the task when dropped, so every way out of a delay loop (an error, VLC closing the
+/// connection, the end of the stream) also stops the audio worker and frees its models.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How long ffmpeg may take to open the source and connect to the audio tee before the stream
+/// is given up. Slow HLS servers can take a while to answer, so this is generous.
+const AUDIO_TEE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// ffmpeg's `-protocol_whitelist` for one input: network streams may only use HTTP(S) and
+/// what it is built on; local files only the file protocol. This keeps a playlist from pulling
+/// in `file:`, `concat:`, `subfile:`, `tcp:` listeners or other protocols.
+fn input_protocol_whitelist(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        "http,https,tcp,tls,crypto,httpproxy"
+    } else {
+        "file,crypto"
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Log ffmpeg's stderr as it arrives, one line at a time, instead of buffering the whole stream.
+fn spawn_stderr_logger(stderr: Option<tokio::process::ChildStderr>) {
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let line = line.trim();
+                if !line.is_empty() {
+                    tracing::debug!(target: "ffmpeg", "{}", line);
+                }
+            }
+        });
+    }
+}
+
+/// Work handed from the audio reader to the ASR task. The reader never waits for Whisper, so a
+/// slow transcription can no longer stall ffmpeg (and with it the video).
+enum AsrItem {
+    Segment { samples: Vec<f32>, start_ms: u64, duration_ms: u64 },
+    Clock { audio_ms: u64, in_speech: bool },
+}
+
+#[derive(Default)]
+struct AsrQueueState {
+    items: VecDeque<AsrItem>,
+    pending_audio_ms: u64,
+    closed: bool,
+    finished: bool,
+    dropped_ms: u64,
+}
+
+/// A queue between the reader and the ASR task that holds at most `max_pending_ms` of speech.
+/// When transcription falls behind, the oldest speech is skipped instead of growing without end.
+struct AsrQueue {
+    state: std::sync::Mutex<AsrQueueState>,
+    notify: tokio::sync::Notify,
+    max_pending_ms: u64,
+}
+
+impl AsrQueue {
+    fn new(delay_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(AsrQueueState::default()),
+            notify: tokio::sync::Notify::new(),
+            max_pending_ms: delay_ms.saturating_mul(2).max(20_000),
+        })
+    }
+
+    fn push(&self, item: AsrItem) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match item {
+                AsrItem::Clock { .. } => {
+                    // Only the newest clock reading matters.
+                    if matches!(st.items.back(), Some(AsrItem::Clock { .. })) {
+                        st.items.pop_back();
+                    }
+                    st.items.push_back(item);
+                }
+                AsrItem::Segment { duration_ms, .. } => {
+                    st.pending_audio_ms += duration_ms;
+                    st.items.push_back(item);
+                    while st.pending_audio_ms > self.max_pending_ms {
+                        let Some(pos) = st.items.iter().position(|i| matches!(i, AsrItem::Segment { .. })) else {
+                            break;
+                        };
+                        if let Some(AsrItem::Segment { duration_ms, .. }) = st.items.remove(pos) {
+                            st.pending_audio_ms = st.pending_audio_ms.saturating_sub(duration_ms);
+                            st.dropped_ms += duration_ms;
+                        }
+                    }
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    /// The reader is done: let the ASR task finish what is queued, then stop.
+    fn finish(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.finished = true;
+        st.closed = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    /// The reader went away without finishing (the stream was stopped): drop queued work.
+    fn abandon(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.finished {
+            st.items.clear();
+            st.pending_audio_ms = 0;
+        }
+        st.closed = true;
+        drop(st);
+        self.notify.notify_one();
+    }
+
+    async fn pop(&self) -> Option<AsrItem> {
+        loop {
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.dropped_ms > 0 {
+                    tracing::warn!(
+                        skipped_ms = st.dropped_ms,
+                        "speech recognition is falling behind; skipped the oldest audio to stay in sync"
+                    );
+                    st.dropped_ms = 0;
+                }
+                if let Some(item) = st.items.pop_front() {
+                    if let AsrItem::Segment { duration_ms, .. } = &item {
+                        st.pending_audio_ms = st.pending_audio_ms.saturating_sub(*duration_ms);
+                    }
+                    return Some(item);
+                }
+                if st.closed {
+                    return None;
+                }
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// Closes the queue when the reader stops for any reason, including being aborted.
+struct AsrQueueCloser(Arc<AsrQueue>);
+
+impl Drop for AsrQueueCloser {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 /// Start the FFmpeg dual-output + Rust delay-buffer + live subtitle injection pipeline.
 /// Returns a receiver yielding live Matroska (`.mkv`) byte chunks for HTTP streaming to VLC.
 pub async fn start_mkv_proxy(
@@ -119,7 +283,8 @@ pub async fn start_mkv_proxy(
             if *realtime {
                 cmd.arg("-re");
             }
-            cmd.arg("-i")
+            cmd.args(["-protocol_whitelist", input_protocol_whitelist(url)])
+                .arg("-i")
                 .arg(url)
                 // Output 1: untouched video + audio stream copy into live Matroska on stdout
                 .args([
@@ -195,17 +360,7 @@ pub async fn start_mkv_proxy(
     let stderr = child.stderr.take();
 
     // Forward ffmpeg warnings/errors to tracing so issues are visible.
-    if let Some(mut stderr) = stderr {
-        tokio::spawn(async move {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf).await;
-            for line in buf.lines() {
-                if !line.trim().is_empty() {
-                    tracing::debug!(target: "ffmpeg", "{}", line);
-                }
-            }
-        });
-    }
+    spawn_stderr_logger(stderr);
 
     let cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>> = Arc::new(Mutex::new(VecDeque::new()));
     let (tx, rx) = mpsc::channel::<Result<Bytes>>(32);
@@ -213,7 +368,7 @@ pub async fn start_mkv_proxy(
     // Task 1: Audio tee reader + VAD segmenter + ASR + sentence accumulator + NLLB/LLM translator worker
     let audio_cues = Arc::clone(&cue_queue);
     let audio_cfg = config.clone();
-    let audio_task = tokio::spawn(async move {
+    let audio_task = AbortOnDrop(tokio::spawn(async move {
         if let Err(err) = run_audio_worker(
             audio_listener,
             audio_cfg,
@@ -225,7 +380,7 @@ pub async fn start_mkv_proxy(
         {
             tracing::debug!("audio worker stopped: {err:#}");
         }
-    });
+    }));
 
     // Task 2: Matroska parser + delay ring buffer + subtitle injector
     tokio::spawn(async move {
@@ -248,7 +403,10 @@ async fn run_audio_worker(
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     slice_for_fast_switch: bool,
 ) -> Result<()> {
-    let (mut socket, _) = listener.accept().await?;
+    let (mut socket, _) = tokio::time::timeout(AUDIO_TEE_ACCEPT_TIMEOUT, listener.accept())
+        .await
+        .context("ffmpeg never connected to the audio tee")??;
+    drop(listener);
     tracing::debug!("ffmpeg connected to local PCM audio tee");
 
     // If AI models are still downloading or loading into GPU/CPU in the background, drain
@@ -369,6 +527,45 @@ async fn run_audio_worker(
         None => None,
     };
 
+    // Whisper runs in its own task fed by a bounded queue; this task only reads PCM and runs
+    // the (fast) VAD, so ffmpeg's audio tee is always drained and the video never stalls.
+    let queue = AsrQueue::new(config.delay_ms);
+    let closer = AsrQueueCloser(Arc::clone(&queue));
+    let asr_task = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        let config = config.clone();
+        async move {
+            while let Some(item) = queue.pop().await {
+                match item {
+                    AsrItem::Segment { samples, start_ms, duration_ms } => {
+                        let sentences = transcribe_into_accumulator(
+                            &transcriber,
+                            &config,
+                            &mut accumulator,
+                            &samples,
+                            start_ms,
+                            duration_ms,
+                        )
+                        .await;
+                        for sentence in sentences {
+                            let _ = sent_tx.send(sentence).await;
+                        }
+                    }
+                    AsrItem::Clock { audio_ms, in_speech } => {
+                        // Flush a pending unpunctuated sentence after real silence or its deadline.
+                        if let Some(sentence) = accumulator.poll_audio_clock(audio_ms, in_speech) {
+                            let _ = sent_tx.send(sentence).await;
+                        }
+                    }
+                }
+            }
+            if let Some(sentence) = accumulator.flush() {
+                let _ = sent_tx.send(sentence).await;
+            }
+            // `sent_tx` drops here, which lets the translator task finish.
+        }
+    });
+
     if let Some(ref mut segmenter) = vad {
         let bytes_per_step = STEP_SAMPLES * 4;
         let mut raw_buf = vec![0u8; bytes_per_step];
@@ -397,26 +594,16 @@ async fn run_audio_worker(
             }
 
             for seg in segmenter.push_samples(&samples) {
-                let sentences = transcribe_into_accumulator(
-                    &transcriber,
-                    &config,
-                    &mut accumulator,
-                    &seg.samples,
-                    seg.start_ms,
-                    seg.duration_ms,
-                )
-                .await;
-                for sentence in sentences {
-                    let _ = sent_tx.send(sentence).await;
-                }
+                queue.push(AsrItem::Segment {
+                    samples: seg.samples,
+                    start_ms: seg.start_ms,
+                    duration_ms: seg.duration_ms,
+                });
             }
-
-            // Flush any pending unpunctuated sentence after genuine silence or budget deadline.
-            if let Some(sentence) =
-                accumulator.poll_audio_clock(current_audio_ms, segmenter.is_in_speech())
-            {
-                let _ = sent_tx.send(sentence).await;
-            }
+            queue.push(AsrItem::Clock {
+                audio_ms: current_audio_ms,
+                in_speech: segmenter.is_in_speech(),
+            });
 
             if filled < bytes_per_step {
                 break;
@@ -424,81 +611,59 @@ async fn run_audio_worker(
         }
 
         if let Some(seg) = segmenter.flush() {
-            let sentences = transcribe_into_accumulator(
-                &transcriber,
-                &config,
-                &mut accumulator,
-                &seg.samples,
-                seg.start_ms,
-                seg.duration_ms,
-            )
-            .await;
-            for sentence in sentences {
-                let _ = sent_tx.send(sentence).await;
+            queue.push(AsrItem::Segment {
+                samples: seg.samples,
+                start_ms: seg.start_ms,
+                duration_ms: seg.duration_ms,
+            });
+        }
+    } else {
+        // Fallback fixed-chunk mode (used by `--demo` or `--no-vad`).
+        let chunk_ms = config.audio_chunk_ms.max(500);
+        let samples_per_chunk = (16_000 * chunk_ms / 1000) as usize;
+        let bytes_per_chunk = samples_per_chunk * 4; // f32le = 4 bytes/sample
+        let mut raw_buf = vec![0u8; bytes_per_chunk];
+        let mut total_samples_read: u64 = initial_samples_drained;
+
+        loop {
+            let mut filled = 0usize;
+            while filled < bytes_per_chunk {
+                let n = socket.read(&mut raw_buf[filled..]).await?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
             }
-        }
-        if let Some(sentence) = accumulator.flush() {
-            let _ = sent_tx.send(sentence).await;
-        }
-        drop(sent_tx);
-        let _ = translator_task.await;
-        return Ok(());
-    }
-
-    // Fallback fixed-chunk mode (used by `--demo` or `--no-vad`).
-    let chunk_ms = config.audio_chunk_ms.max(500);
-    let samples_per_chunk = (16_000 * chunk_ms / 1000) as usize;
-    let bytes_per_chunk = samples_per_chunk * 4; // f32le = 4 bytes/sample
-    let mut raw_buf = vec![0u8; bytes_per_chunk];
-    let mut total_samples_read: u64 = initial_samples_drained;
-
-    loop {
-        let mut filled = 0usize;
-        while filled < bytes_per_chunk {
-            let n = socket.read(&mut raw_buf[filled..]).await?;
-            if n == 0 {
+            if filled < 4 {
                 break;
             }
-            filled += n;
-        }
-        if filled < 4 {
-            break;
-        }
 
-        let sample_count = filled / 4;
-        let mut samples = Vec::with_capacity(sample_count);
-        for chunk in raw_buf[..sample_count * 4].chunks_exact(4) {
-            samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-        }
+            let sample_count = filled / 4;
+            let mut samples = Vec::with_capacity(sample_count);
+            for chunk in raw_buf[..sample_count * 4].chunks_exact(4) {
+                samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
 
-        let chunk_start_ms = total_samples_read * 1000 / 16_000;
-        let actual_dur_ms = (sample_count as u64 * 1000 / 16_000).max(1);
-        total_samples_read += sample_count as u64;
+            let chunk_start_ms = total_samples_read * 1000 / 16_000;
+            let actual_dur_ms = (sample_count as u64 * 1000 / 16_000).max(1);
+            total_samples_read += sample_count as u64;
 
-        let sentences = transcribe_into_accumulator(
-            &transcriber,
-            &config,
-            &mut accumulator,
-            &samples,
-            chunk_start_ms,
-            actual_dur_ms,
-        )
-        .await;
-        for sentence in sentences {
-            let _ = sent_tx.send(sentence).await;
-        }
+            queue.push(AsrItem::Segment {
+                samples,
+                start_ms: chunk_start_ms,
+                duration_ms: actual_dur_ms,
+            });
 
-        if filled < bytes_per_chunk {
-            break;
+            if filled < bytes_per_chunk {
+                break;
+            }
         }
     }
 
-    if let Some(sentence) = accumulator.flush() {
-        let _ = sent_tx.send(sentence).await;
-    }
-    drop(sent_tx);
+    queue.finish();
+    drop(closer);
+    let _ = asr_task.await;
     let _ = translator_task.await;
-
     Ok(())
 }
 
@@ -631,7 +796,7 @@ async fn run_mkv_delay_loop(
     config: &PipelineConfig,
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     tx: &mpsc::Sender<Result<Bytes>>,
-    audio_task: tokio::task::JoinHandle<()>,
+    mut audio_task: AbortOnDrop,
 ) -> Result<()> {
     let tracks = config.effective_tracks();
     let primary_track = &tracks[0];
@@ -664,7 +829,6 @@ async fn run_mkv_delay_loop(
     encode_id(ID_SEGMENT, &mut header_out);
     header_out.extend_from_slice(&UNKNOWN_SIZE_BYTES);
     if tx.send(Ok(Bytes::from(header_out))).await.is_err() {
-        audio_task.abort();
         return Ok(());
     }
 
@@ -687,7 +851,6 @@ async fn run_mkv_delay_loop(
                 let mut out = Vec::with_capacity(payload.len() + 12);
                 write_element(ID_INFO, &payload, &mut out);
                 if tx.send(Ok(Bytes::from(out))).await.is_err() {
-                    audio_task.abort();
                     return Ok(());
                 }
             }
@@ -702,7 +865,6 @@ async fn run_mkv_delay_loop(
                     "injected S_TEXT/ASS subtitle track into Matroska header"
                 );
                 if tx.send(Ok(Bytes::from(tracks_bytes))).await.is_err() {
-                    audio_task.abort();
                     return Ok(());
                 }
             }
@@ -752,8 +914,7 @@ async fn run_mkv_delay_loop(
                         &mut read_order,
                     )?;
                     if tx.send(Ok(Bytes::from(out))).await.is_err() {
-                        audio_task.abort();
-                        return Ok(());
+                            return Ok(());
                     }
                 }
             }
@@ -763,8 +924,7 @@ async fn run_mkv_delay_loop(
                     let mut out = Vec::with_capacity(payload.len() + 12);
                     write_element(other, &payload, &mut out);
                     if tx.send(Ok(Bytes::from(out))).await.is_err() {
-                        audio_task.abort();
-                        return Ok(());
+                            return Ok(());
                     }
                 }
             }
@@ -772,7 +932,7 @@ async fn run_mkv_delay_loop(
     }
 
     // 4. Clean EOF: wait briefly for final audio transcription chunk, then flush delay buffer.
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), audio_task).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut audio_task.0).await;
     let base = base_ts_ms.unwrap_or(0);
     while let Some(oldest) = delay_queue.pop_front() {
         let next_ts = delay_queue
@@ -802,6 +962,9 @@ async fn run_mkv_delay_loop(
     Ok(())
 }
 
+/// A late subtitle is still shown if at least this much of it is left.
+const LATE_CUE_MIN_MS: u64 = 300;
+
 async fn take_multi_cues_before(
     cue_queue: &Arc<Mutex<VecDeque<MultiTrackCue>>>,
     base_ts_ms: u64,
@@ -814,7 +977,20 @@ async fn take_multi_cues_before(
         let abs_start = base_ts_ms.saturating_add(front.start_ms);
         if abs_start < next_cluster_ts_ms {
             let mut cue = q.pop_front().unwrap();
-            cue.start_ms = abs_start.max(cluster_ts_ms);
+            if abs_start < cluster_ts_ms {
+                // Speech recognition finished after this moment had already gone out. Show only
+                // the part still ahead, so late lines never push later ones out of sync.
+                let abs_end = abs_start.saturating_add(cue.duration_ms);
+                let remaining = abs_end.saturating_sub(cluster_ts_ms);
+                if remaining < LATE_CUE_MIN_MS {
+                    tracing::debug!(late_ms = cluster_ts_ms - abs_start, "dropped a subtitle that arrived too late");
+                    continue;
+                }
+                cue.start_ms = cluster_ts_ms;
+                cue.duration_ms = remaining;
+            } else {
+                cue.start_ms = abs_start;
+            }
             matched.push(cue);
         } else {
             break;
@@ -868,7 +1044,7 @@ pub async fn start_fmp4_proxy(
 
     match &source {
         SourceSpec::Url { url, realtime } => {
-            let resolved = if url.contains(".m3u8") {
+            let resolved = if is_http_url(url) && url.contains(".m3u8") {
                 resolve_hls_variant_url(url).await
             } else {
                 ResolvedMedia {
@@ -889,7 +1065,9 @@ pub async fn start_fmp4_proxy(
                     "1000000",
                 ]);
             }
-            cmd.arg("-i").arg(&resolved.video_url);
+            cmd.args(["-protocol_whitelist", input_protocol_whitelist(&resolved.video_url)])
+                .arg("-i")
+                .arg(&resolved.video_url);
 
             if let Some(ref audio_url) = resolved.audio_url {
                 if audio_url.contains(".m3u8") {
@@ -902,7 +1080,9 @@ pub async fn start_fmp4_proxy(
                         "1000000",
                     ]);
                 }
-                cmd.arg("-i").arg(audio_url);
+                cmd.args(["-protocol_whitelist", input_protocol_whitelist(audio_url)])
+                    .arg("-i")
+                    .arg(audio_url);
                 // Output 1: video from input 0 + demuxed audio from input 1
                 cmd.args([
                     "-map",
@@ -1012,24 +1192,14 @@ pub async fn start_fmp4_proxy(
         .context("ffmpeg stdout was not captured")?;
     let stderr = child.stderr.take();
 
-    if let Some(mut stderr) = stderr {
-        tokio::spawn(async move {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf).await;
-            for line in buf.lines() {
-                if !line.trim().is_empty() {
-                    tracing::debug!(target: "ffmpeg", "{}", line);
-                }
-            }
-        });
-    }
+    spawn_stderr_logger(stderr);
 
     let cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>> = Arc::new(Mutex::new(VecDeque::new()));
     let (tx, rx) = mpsc::channel::<Result<Bytes>>(32);
 
     let audio_cues = Arc::clone(&cue_queue);
     let audio_cfg = config.clone();
-    let audio_task = tokio::spawn(async move {
+    let audio_task = AbortOnDrop(tokio::spawn(async move {
         if let Err(err) = run_audio_worker(
             audio_listener,
             audio_cfg,
@@ -1041,7 +1211,7 @@ pub async fn start_fmp4_proxy(
         {
             tracing::debug!("audio worker stopped: {err:#}");
         }
-    });
+    }));
 
     tokio::spawn(async move {
         let res = run_fmp4_delay_loop(stdout, &config, cue_queue, &tx, audio_task).await;
@@ -1060,7 +1230,7 @@ async fn run_fmp4_delay_loop(
     config: &PipelineConfig,
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     tx: &mpsc::Sender<Result<Bytes>>,
-    audio_task: tokio::task::JoinHandle<()>,
+    mut audio_task: AbortOnDrop,
 ) -> Result<()> {
     let tracks = config.effective_tracks();
     let track_names: Vec<String> = tracks.iter().map(|t| t.name.clone()).collect();
@@ -1068,7 +1238,7 @@ async fn run_fmp4_delay_loop(
     // Dedicated reader task so FFmpeg's stdout pipe is ALWAYS drained immediately without
     // ever stalling behind fragment pacing or HTTP backpressure.
     let (box_tx, mut box_rx) = mpsc::channel::<Result<crate::fmp4::Mp4Box>>(128);
-    let reader_task = tokio::spawn(async move {
+    let reader_task = AbortOnDrop(tokio::spawn(async move {
         let mut reader = BufReader::with_capacity(128 * 1024, stdout);
         loop {
             match read_box_async(&mut reader).await {
@@ -1084,7 +1254,7 @@ async fn run_fmp4_delay_loop(
                 }
             }
         }
-    });
+    }));
 
     let mut init_segment = Vec::new();
     let mut init_sent = false;
@@ -1152,9 +1322,7 @@ async fn run_fmp4_delay_loop(
                         _ => {}
                     },
                     Some(Err(err)) => {
-                        audio_task.abort();
-                        reader_task.abort();
-                        return Err(err);
+                            return Err(err);
                     }
                     None => {
                         stream_eof = true;
@@ -1206,8 +1374,6 @@ async fn run_fmp4_delay_loop(
                     .await
                     .is_err()
                 {
-                    audio_task.abort();
-                    reader_task.abort();
                     return Ok(());
                 }
             }
@@ -1227,17 +1393,15 @@ async fn run_fmp4_delay_loop(
             )
             .await
             {
-                audio_task.abort();
-                reader_task.abort();
                 return Ok(());
             }
         }
     }
 
-    reader_task.abort();
+    drop(reader_task);
 
     // Flush remaining buffered fragments cleanly on EOF.
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), audio_task).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(1500), &mut audio_task.0).await;
     if !init_sent && !init_segment.is_empty() {
         let _ = tx.send(Ok(Bytes::from(std::mem::take(&mut init_segment)))).await;
     }
@@ -1280,7 +1444,7 @@ async fn resolve_hls_variant_url(master_url: &str) -> ResolvedMedia {
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
-        .user_agent("vlc-live-subs/0.1")
+        .user_agent(concat!("vlc-live-subs/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,
@@ -1291,9 +1455,16 @@ async fn resolve_hls_variant_url(master_url: &str) -> ResolvedMedia {
         return fallback();
     };
     let final_url = resp.url().to_string();
+    // A master playlist is a few KB; refuse anything that claims to be huge.
+    if resp.content_length().is_some_and(|n| n > 2 * 1_048_576) {
+        return fallback();
+    }
     let Ok(body) = resp.text().await else {
         return fallback();
     };
+    if body.len() > 2 * 1_048_576 {
+        return fallback();
+    }
 
     if !body.contains("#EXT-X-STREAM-INF:") {
         return fallback();
@@ -1364,6 +1535,11 @@ async fn resolve_hls_variant_url(master_url: &str) -> ResolvedMedia {
     }
 
     if let Some((bw, video_url, audio_url)) = best_smooth.or(lowest_any) {
+        // The playlist comes from the network: only follow variants that are HTTP(S) too.
+        if !is_http_url(&video_url) || audio_url.as_deref().is_some_and(|a| !is_http_url(a)) {
+            tracing::warn!("HLS playlist names a non-HTTP variant; playing the original address instead");
+            return fallback();
+        }
         tracing::info!(
             bandwidth = bw,
             video_url = %video_url,
@@ -1538,4 +1714,58 @@ async fn emit_fmp4_fragment_with_cues(
     combined.extend_from_slice(&mdat_bytes);
 
     tx.send(Ok(Bytes::from(combined))).await.is_ok()
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn cue(start_ms: u64, duration_ms: u64) -> MultiTrackCue {
+        MultiTrackCue { start_ms, duration_ms, texts: vec!["x".into()], clear_after: true }
+    }
+
+    #[tokio::test]
+    async fn late_cues_are_trimmed_or_dropped_not_shifted() {
+        let q = Arc::new(Mutex::new(VecDeque::from(vec![
+            cue(0, 1_000),     // ended before the cluster: dropped
+            cue(1_500, 2_000), // 1 s late: keeps its last 1.5 s
+            cue(3_200, 500),   // on time
+        ])));
+        let got = take_multi_cues_before(&q, 0, 2_000, 4_000).await;
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].start_ms, got[0].duration_ms), (2_000, 1_185)); // trimmed to 15 ms before the next cue
+        assert_eq!(got[1].start_ms, 3_200);
+    }
+
+    #[tokio::test]
+    async fn asr_queue_skips_oldest_speech_when_behind() {
+        let q = AsrQueue::new(5_000); // holds at most 20 s
+        for i in 0..30u64 {
+            q.push(AsrItem::Segment { samples: Vec::new(), start_ms: i * 1_000, duration_ms: 1_000 });
+            q.push(AsrItem::Clock { audio_ms: i * 1_000, in_speech: false });
+        }
+        q.finish();
+        let mut segments = Vec::new();
+        while let Some(item) = q.pop().await {
+            if let AsrItem::Segment { start_ms, .. } = item {
+                segments.push(start_ms);
+            }
+        }
+        assert_eq!(segments.len(), 20);
+        assert_eq!(segments[0], 10_000);
+    }
+
+    #[tokio::test]
+    async fn abandoned_asr_queue_stops_the_worker() {
+        let q = AsrQueue::new(5_000);
+        q.push(AsrItem::Segment { samples: Vec::new(), start_ms: 0, duration_ms: 1_000 });
+        drop(AsrQueueCloser(Arc::clone(&q)));
+        assert!(q.pop().await.is_none());
+    }
+
+    #[test]
+    fn inputs_get_a_narrow_protocol_whitelist() {
+        assert_eq!(input_protocol_whitelist("https://x/y.m3u8"), "http,https,tcp,tls,crypto,httpproxy");
+        assert_eq!(input_protocol_whitelist("/Users/me/a.mp4"), "file,crypto");
+    }
 }

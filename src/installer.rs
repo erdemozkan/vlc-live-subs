@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::models::{
     check_cached_models, clear_model_progress, configure_installer_progress,
-    download_file_with_progress, ensure_llm_model_ready, ensure_model_ready,
+    FilePin, download_file_with_progress, ensure_llm_model_ready, ensure_model_ready,
     ensure_nllb_model_ready, ensure_vad_model_ready, report_installer_milestone,
 };
 
@@ -182,13 +182,12 @@ pub fn find_existing_ffmpeg(requested: &str) -> Option<String> {
                     .join("ffmpeg.exe"),
             );
         }
-        if let Some(prog) = std::env::var_os("ProgramData") {
-            candidates.push(PathBuf::from(prog).join("chocolatey").join("bin").join("ffmpeg.exe"));
-        }
+        // Only per-user folders: `C:\ffmpeg` and folders under `ProgramData` can be created by any
+        // user on a shared PC, so a program planted there must never be picked up and autostarted.
+        // (Chocolatey's own folder is on PATH when it is installed, which step 1 already covers.)
         if let Some(home) = std::env::var_os("USERPROFILE") {
             candidates.push(PathBuf::from(home).join("scoop").join("shims").join("ffmpeg.exe"));
         }
-        candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -225,19 +224,23 @@ pub async fn ensure_ffmpeg_ready(requested: &str) -> Result<String> {
     tokio::fs::create_dir_all(&bin_dir).await?;
     let target_bin = bin_dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
 
-    let (url, archive_name) = static_ffmpeg_download_spec()?;
-    let archive_path = bin_dir.join(archive_name);
+    let pin = static_ffmpeg_download_spec()?;
+    let archive_path = bin_dir.join("ffmpeg-download.zip");
 
     tracing::info!(
-        url = %url,
+        url = %pin.file.url,
         dest = %target_bin.display(),
-        "ffmpeg not found on system; downloading standalone static ffmpeg..."
+        "ffmpeg not found on system; downloading standalone static ffmpeg {}...",
+        FFMPEG_VERSION
     );
-    println!("      ffmpeg not found on system — downloading standalone static ffmpeg...");
-    download_file_with_progress(url, &archive_path, "FFmpeg Media Engine").await?;
+    println!("      ffmpeg not found on system — downloading standalone static ffmpeg {FFMPEG_VERSION}...");
+    download_file_with_progress(pin.file.url, &archive_path, "FFmpeg Media Engine", Some(pin.file.expected()))
+        .await?;
 
     report_installer_milestone(28, "Step 2 of 5: Extracting FFmpeg", "Unpacking standalone ffmpeg binary...");
-    extract_ffmpeg_archive(&archive_path, &bin_dir, &target_bin)?;
+    let (archive, target) = (archive_path.clone(), target_bin.clone());
+    let inner = pin.inner_path;
+    tokio::task::spawn_blocking(move || extract_ffmpeg_from_zip(&archive, inner, &target)).await??;
     let _ = tokio::fs::remove_file(&archive_path).await;
 
     #[cfg(unix)]
@@ -258,48 +261,73 @@ pub async fn ensure_ffmpeg_ready(requested: &str) -> Result<String> {
     Ok(target_bin.to_string_lossy().into_owned())
 }
 
-fn static_ffmpeg_download_spec() -> Result<(&'static str, &'static str)> {
+/// The ffmpeg release the installer downloads when none is on the system.
+const FFMPEG_VERSION: &str = "9.1";
+
+/// A pinned ffmpeg zip and the path of the ffmpeg program inside it.
+struct FfmpegPin {
+    file: FilePin,
+    inner_path: &'static str,
+}
+
+/// Versioned ffmpeg 9.1 builds whose addresses never change, each checked by SHA-256 and size:
+/// Martin Riedl's build server for macOS and Linux, Gyan's essentials build for Windows.
+/// Windows on ARM runs the x86-64 build under emulation, like the app itself.
+fn static_ffmpeg_download_spec() -> Result<FfmpegPin> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        return Ok((
-            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip",
-            "ffmpeg-download.zip",
-        ));
+        return Ok(FfmpegPin {
+            file: FilePin {
+                url: "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip",
+                sha256: "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
+                size: 28_623_086,
+            },
+            inner_path: "ffmpeg",
+        });
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
-        return Ok((
-            "https://evermeet.cx/ffmpeg/getrelease/zip",
-            "ffmpeg-download.zip",
-        ));
+        return Ok(FfmpegPin {
+            file: FilePin {
+                url: "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip",
+                sha256: "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e",
+                size: 34_064_287,
+            },
+            inner_path: "ffmpeg",
+        });
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(target_os = "windows")]
     {
-        return Ok((
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-            "ffmpeg-download.zip",
-        ));
-    }
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        return Ok((
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-winarm64-gpl.zip",
-            "ffmpeg-download.zip",
-        ));
+        return Ok(FfmpegPin {
+            file: FilePin {
+                url: "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+                sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+                size: 119_467_219,
+            },
+            inner_path: "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe",
+        });
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        return Ok((
-            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
-            "ffmpeg-download.tar.xz",
-        ));
+        return Ok(FfmpegPin {
+            file: FilePin {
+                url: "https://ffmpeg.martin-riedl.de/download/linux/amd64/1795205506_9.1/ffmpeg.zip",
+                sha256: "707d4fa675932cc310e39e1506ac9224049786119689e345fed1c453a8a0896e",
+                size: 33_573_944,
+            },
+            inner_path: "ffmpeg",
+        });
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        return Ok((
-            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz",
-            "ffmpeg-download.tar.xz",
-        ));
+        return Ok(FfmpegPin {
+            file: FilePin {
+                url: "https://ffmpeg.martin-riedl.de/download/linux/arm64/1795204341_9.1/ffmpeg.zip",
+                sha256: "e42242dd20b01cf9fe6cff1902b6e5e72be07c2b551d95abc8f332cdb0ff7d86",
+                size: 29_002_466,
+            },
+            inner_path: "ffmpeg",
+        });
     }
     #[allow(unreachable_code)]
     {
@@ -311,79 +339,25 @@ fn static_ffmpeg_download_spec() -> Result<(&'static str, &'static str)> {
     }
 }
 
-fn extract_ffmpeg_archive(archive: &Path, bin_dir: &Path, target_bin: &Path) -> Result<()> {
-    let staging = bin_dir.join("_ffmpeg_extract");
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
-
-    let archive_name = archive
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-
-    let status = if archive_name.ends_with(".tar.xz") {
-        Command::new("tar")
-            .arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&staging)
-            .status()
-            .context("failed to run `tar -xf` to extract ffmpeg")?
-    } else if cfg!(target_os = "macos") {
-        Command::new("ditto")
-            .arg("-x")
-            .arg("-k")
-            .arg(archive)
-            .arg(&staging)
-            .status()
-            .context("failed to run `ditto` to extract ffmpeg.zip")?
-    } else if cfg!(windows) {
-        // `tar.exe -xf` ships built-in on all Windows 10 (1803+) & Windows 11 builds.
-        Command::new("tar.exe")
-            .arg("-xf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&staging)
-            .status()
-            .context("failed to run `tar.exe -xf` to extract ffmpeg.zip")?
-    } else {
-        Command::new("unzip")
-            .arg("-q")
-            .arg("-o")
-            .arg(archive)
-            .arg("-d")
-            .arg(&staging)
-            .status()
-            .context("failed to run `unzip` to extract ffmpeg.zip")?
-    };
-
-    if !status.success() {
-        let _ = std::fs::remove_dir_all(&staging);
-        bail!("archive extraction failed for {}", archive.display());
+/// Copy the one entry named `inner_path` out of a verified zip into `target_bin`. Nothing else in
+/// the archive is written, so names like `../x` in it can never reach the disk.
+fn extract_ffmpeg_from_zip(archive: &Path, inner_path: &str, target_bin: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive)
+        .with_context(|| format!("failed to open {}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .context("downloaded ffmpeg archive is not a valid zip")?;
+    let mut entry = zip
+        .by_name(inner_path)
+        .with_context(|| format!("could not locate `{inner_path}` inside the ffmpeg archive"))?;
+    let tmp = target_bin.with_extension("partial");
+    {
+        let mut out = std::fs::File::create(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        std::io::copy(&mut entry, &mut out).context("failed to unpack ffmpeg")?;
     }
-
-    let wanted = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    let found = find_file_recursive(&staging, wanted)
-        .with_context(|| format!("could not locate `{wanted}` inside downloaded archive"))?;
-    std::fs::copy(&found, target_bin)?;
-    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::rename(&tmp, target_bin)
+        .with_context(|| format!("failed to install {}", target_bin.display()))?;
     Ok(())
-}
-
-fn find_file_recursive(dir: &Path, wanted_name: &str) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() && path.file_name().and_then(|s| s.to_str()) == Some(wanted_name) {
-            return Some(path);
-        }
-        if path.is_dir() {
-            if let Some(sub) = find_file_recursive(&path, wanted_name) {
-                return Some(sub);
-            }
-        }
-    }
-    None
 }
 
 /// Options controlling `--install` model pre-fetching and GUI progress reporting.
@@ -995,6 +969,30 @@ fn stop_and_remove_service() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_only_the_named_ffmpeg_entry_from_a_zip() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("vls-zip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("ffmpeg.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escaped.txt", opts).unwrap();
+            zw.write_all(b"should never be written").unwrap();
+            zw.start_file("build/bin/ffmpeg.exe", opts).unwrap();
+            zw.write_all(b"fake ffmpeg").unwrap();
+            zw.finish().unwrap();
+        }
+        let target = dir.join("out").join("ffmpeg.exe");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        extract_ffmpeg_from_zip(&archive, "build/bin/ffmpeg.exe", &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fake ffmpeg");
+        assert!(!dir.join("escaped.txt").exists() && !dir.parent().unwrap().join("escaped.txt").exists());
+        assert!(extract_ffmpeg_from_zip(&archive, "missing", &target).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn resolves_platform_app_bin_and_vlc_lua_dirs() {

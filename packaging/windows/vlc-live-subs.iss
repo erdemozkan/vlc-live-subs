@@ -2,7 +2,7 @@
 ; Builds a 1-click user-mode `vlc-live-subs-windows-x86_64-setup.exe` (no UAC admin prompt needed)
 ; with live download progress for Core Speech AI (~182 MB) and optional full offline preload.
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #ifndef MyBinPath
   #define MyBinPath "..\..\target\release\vlc-live-subs.exe"

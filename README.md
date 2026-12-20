@@ -17,13 +17,13 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
     ```bash
     curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
-- **Windows (Windows 10 & Windows 11, 64-bit — Zero Admin Required):**
+- **Windows (Windows 10 & Windows 11, 64-bit — Zero Admin Required; Windows on ARM runs the x64 build through Windows' built-in emulation):**
   - Run **`vlc-live-subs-windows-x86_64-setup.exe`** from Releases, **or** run in PowerShell:
     ```powershell
     irm https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.ps1 | iex
     ```
-- **Linux (Ubuntu, Debian, Fedora, Arch, Mint — Native, Snap & Flatpak VLC):**
-  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.0.0_amd64.deb`), **or** install per-user on any distro:
+- **Linux (Ubuntu, Debian, Fedora, Arch, Mint — x86-64 & ARM64 — Native, Snap & Flatpak VLC):**
+  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.0_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
     ```bash
     curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
@@ -37,10 +37,18 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
 3. Pick your subtitle tracks (e.g. `orig,en,tr,es`) and translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
 4. Switch languages anytime from VLC's native **Subtitles → Sub Track** menu.
 
-> **Smart 2-Stage AI Model Download & Live Progress (`v1.1`):**
+> **Smart 2-Stage AI Model Download & Live Progress:**
 > 1. **During Install (`--install` / `.dmg` / `.exe` / `.deb`):** The installer pre-downloads `ffmpeg` (if missing) and the lightweight **Core Speech AI** (`Silero VAD` + `Whisper small`, `~182 MB`) with a **live `% + MB/s` progress bar** (macOS `.dmg` and Windows Setup `.exe` also offer a 1-click *Full Offline Preload* option).
 > 2. **Inside VLC (Zero Timeout, Live On-Screen `%`):** Larger translation models (**`TranslateGemma-4B` `~2.3 GB`** or **`NLLB-200` `~616 MB`**) show `[Ready - Cached]` vs `[auto-download on 1st use]` badges right inside the VLC Extension dropdown. On first use, **your video starts playing immediately with zero timeout** while a live subtitle on the video screen displays `[AI Setup] Downloading TranslateGemma-4B: 42% (985 / 2350 MB @ 28.4 MB/s)` until live translated subtitles automatically take over.
 > 3. **Zero Idle Footprint (`--service` mode):** Idles at **~11 MB RAM, 0% CPU, and 0 MB GPU**, dynamically switches Whisper between GPU and CPU for Single-GPU-Owner safety, and **unloads all AI models back to ~11 MB RAM** 3 minutes after playback ends.
+
+### Security & Privacy (`v1.2`)
+
+- **Your audio never leaves your computer.** The service listens only on `127.0.0.1:8787` and only answers VLC on this machine: requests from web pages (any `Origin`, a cross-site `Sec-Fetch-Site`, a foreign `Referer` or `Host`) are refused, which also blocks DNS-rebinding tricks.
+- **Only real media is opened.** Sources must be `http(s)://` streams, `file://` URIs or absolute local paths, and `ffmpeg` gets a narrow `-protocol_whitelist` for each input.
+- **Pinned, verified downloads.** Every AI model is pinned to an exact Hugging Face commit and checked by SHA-256 and size; the auto-installed `ffmpeg` is a pinned `9.1` build, also checked by SHA-256. Downloads resume after a dropped connection and time out instead of hanging.
+- **Bounded resources.** At most 3 streams at once, `delay_ms` capped at `60,000`, and a stopped or failed stream frees its models and `ffmpeg` immediately. If speech recognition falls behind, the oldest audio is skipped so subtitles stay in sync and the video never stalls.
+- **Verified installers.** Each release publishes `SHA256SUMS`; `install.sh` and `install.ps1` check the download against it before running anything. The `.dmg` and `.exe` are not yet signed by Apple or Microsoft, so the first launch needs *Open Anyway* (macOS) or *More info → Run anyway* (Windows).
 
 ### Clean Uninstall
 
@@ -104,7 +112,7 @@ cargo build --release
   iscc packaging\windows\vlc-live-subs.iss
   # Outputs: dist\vlc-live-subs-windows-x86_64-setup.exe
   ```
-- **GitHub Releases CI (`.github/workflows/release.yml`):** Pushing any `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically builds and publishes macOS (`arm64` & `x86_64` `.dmg`), Windows (`x86_64` `.exe` + `.zip`), and Linux (`x86_64` `.deb` + `.tar.gz`) release installers.
+- **GitHub Releases CI (`.github/workflows/release.yml`):** Pushing any `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) automatically builds and publishes macOS (`arm64` & `x86_64` `.dmg`), Windows (`x86_64` `.exe` + `.zip`), and Linux (`x86_64` & `arm64` `.deb` + `.tar.gz`) release installers, plus a `SHA256SUMS` file covering every asset.
 
 ### 3. Manual CLI & Benchmark Usage (Optional)
 
@@ -129,7 +137,7 @@ http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%
 | :--- | :--- |
 | [`src/main.rs`](src/main.rs) | CLI, `--service` on-demand lifecycle & 180s idle auto-unloader, dynamic GPU/CPU ASR switching, HTTP routes |
 | [`src/installer.rs`](src/installer.rs) | Cross-platform `--install` / `--uninstall` (macOS LaunchAgent, Windows `HKCU\...\Run` + hidden VBS, Linux `systemd --user` + Flatpak/Snap VLC) & auto-`ffmpeg` downloader |
-| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.0.0`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
+| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.0`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
 | [`src/pipeline.rs`](src/pipeline.rs) | Dual-output `ffmpeg` stream-copy + 16 kHz PCM tee, `<= 2.5 Mbps` HLS resolver, 10 s HLS pacer |
 | [`src/fmp4.rs`](src/fmp4.rs) | Pure-Rust fMP4 `moov` rewriter + multi-track `tx3g` subtitle fragment injector |
 | [`src/ebml.rs`](src/ebml.rs) | Pure-Rust Matroska/EBML subtitle injector (`/stream.mkv`, `/test.mkv`) |

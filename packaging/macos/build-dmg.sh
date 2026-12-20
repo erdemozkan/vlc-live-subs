@@ -26,7 +26,7 @@ APPLESCRIPT_SRC="$STAGE/installer.applescript"
 cat > "$APPLESCRIPT_SRC" << 'APPLESCRIPT'
 on run
     set resPath to POSIX path of (path to resource "vlc-live-subs")
-    set choiceDialog to display dialog "Install VLC Live AI Subtitles?" & return & return & "• Installs the VLC Extension (VLC -> Extensions -> Live AI Subtitles)" & return & "• Starts the zero-RAM on-demand AI service (~11 MB idle)" & return & "• Configures FFmpeg & downloads Core Speech AI (~182 MB)" & return & return & "Larger translation models (TranslateGemma-4B ~2.3 GB or NLLB-200 ~616 MB) download automatically on first use inside VLC while video plays with live % progress on screen — or choose Full Preload below." buttons {"Cancel", "Full Preload (~2.5 GB)", "Fast Install (~182 MB)"} default button "Fast Install (~182 MB)" with title "VLC Live AI Subtitles (v1.1)"
+    set choiceDialog to display dialog "Install VLC Live AI Subtitles?" & return & return & "• Installs the VLC Extension (VLC -> Extensions -> Live AI Subtitles)" & return & "• Starts the zero-RAM on-demand AI service (~11 MB idle)" & return & "• Configures FFmpeg & downloads Core Speech AI (~182 MB)" & return & return & "Larger translation models (TranslateGemma-4B ~2.3 GB or NLLB-200 ~616 MB) download automatically on first use inside VLC while video plays with live % progress on screen — or choose Full Preload below." buttons {"Cancel", "Full Preload (~2.5 GB)", "Fast Install (~182 MB)"} default button "Fast Install (~182 MB)" with title "VLC Live AI Subtitles (v1.2)"
     set btn to button returned of choiceDialog
     if btn is "Cancel" then
         return
