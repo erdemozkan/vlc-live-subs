@@ -147,7 +147,9 @@ All your languages are ready at the same time as separate subtitle tracks. You c
 
 The tracks are named after their language, for example **Live AI (English) - [English]**. **Live AI (Original - as spoken)** shows the original words.
 
-![Switching subtitle languages in VLC](assets/switch-languages.gif)
+[![Switching subtitle languages in VLC: Subtitles → Subtitle Track → Live AI (English)](assets/switch-languages.jpg)](https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4)
+
+▶ [Watch the 27-second clip](https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4): live subtitles switching from Spanish to English to Turkish.
 
 ## 8. Video files
 

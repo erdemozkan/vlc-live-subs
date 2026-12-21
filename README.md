@@ -39,7 +39,7 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
 3. Pick your subtitle tracks: `orig` plus up to 3 languages, e.g. `orig,en,tr,es` (setup asks for your preferred languages, and the extension remembers your last choice). Then pick a translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
 4. Switch languages anytime from VLC's native **Subtitles → Subtitle Track** menu (macOS; press `S`) or **Subtitle → Sub Track** (Windows & Linux; press `V`).
 
-<p align="center"><img src="assets/switch-languages.gif" alt="Switching live subtitles from the original Spanish to English, then Turkish, in VLC" width="520" /></p>
+<p align="center"><a href="https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4"><img src="assets/switch-languages.jpg" alt="VLC Subtitles menu, Subtitle Track: switching live subtitles from the original Spanish to English" width="640" /></a><br><sub>▶ <a href="https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4">Watch the 27-second clip</a>: live subtitles switching from Spanish to English to Turkish</sub></p>
 
 > **Smart 2-Stage AI Model Download & Live Progress:**
 > 1. **During Install (`--install` / `.dmg` / `.exe` / `.deb`):** The installer pre-downloads `ffmpeg` (if missing) and the lightweight **Core Speech AI** (`Silero VAD` + `Whisper small`, `~182 MB`) with a **live `% + MB/s` progress bar** (macOS `.dmg` and Windows Setup `.exe` also offer a 1-click *Full Offline Preload* option).
