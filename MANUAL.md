@@ -1,0 +1,168 @@
+# VLC Live AI Subtitles: User Manual
+
+Live subtitles for any stream or video file in VLC, made on your own computer. Nothing is sent to the internet.
+
+- [1. What your computer needs](#1-what-your-computer-needs)
+- [2. Which AI model to pick](#2-which-ai-model-to-pick)
+- [3. First run: the AI models download once](#3-first-run-the-ai-models-download-once)
+- [4. Choosing your languages (up to 3)](#4-choosing-your-languages-up-to-3)
+- [5. One language is the fastest](#5-one-language-is-the-fastest)
+- [6. Opening the extension and changing its settings](#6-opening-the-extension-and-changing-its-settings)
+- [7. Switching subtitle languages while you watch](#7-switching-subtitle-languages-while-you-watch)
+- [8. Video files](#8-video-files)
+- [9. Troubleshooting](#9-troubleshooting)
+
+---
+
+## 1. What your computer needs
+
+| | Minimum (works) | Recommended (smooth with 3 languages) |
+|---|---|---|
+| **Computer** | 64-bit, 4-core processor from 2018 or newer | Apple Silicon Mac (M1 or newer), or a PC with a graphics card |
+| **Memory (RAM)** | 8 GB | 16 GB |
+| **Graphics** | Not needed with the NLLB engine | Apple Silicon, or a graphics card with 4 GB+ of its own memory (DirectX 12 or Vulkan) |
+| **Free disk space** | 2 GB | 5 GB (room for two engines) |
+| **System** | macOS 11+, Windows 10/11 (64-bit), Linux (x86-64 or ARM64) | |
+| **VLC** | VLC 3.0 or newer | |
+| **Internet** | Only once, to download the AI models | |
+
+Measured on an Apple M3 with 16 GB, using TranslateGemma-4B with English, Turkish and Spanish:
+- **Two live streams at once** ran smoothly for 5 minutes, with no frozen video.
+- **A Spanish video file** showed 36 of 39 sentences in sync, in both English and Turkish.
+- **Speech recognition** took about 0.7 s per chunk of speech.
+
+Older or smaller computers should use fewer languages or a lighter engine; see the next two sections.
+
+## 2. Which AI model to pick
+
+Pick the engine in the extension's **AI Translation Engine** list.
+
+| Your computer | Engine | Languages |
+|---|---|---|
+| Apple Silicon Mac with 16 GB+, or a PC with a graphics card with 6 GB+ | **TranslateGemma-4B** (best quality) | up to 3 |
+| Apple Silicon Mac with 8 GB, or a graphics card with 4 GB | **TranslateGemma-4B** with **1 language**, or **NLLB-200** for 2–3 | 1, or 2–3 with NLLB |
+| No graphics card, older laptop, or the video stutters | **NLLB-200** (fast, runs on the processor) | 1–2 |
+| Low memory but you want an AI chat-style model | **Gemma-3-1B** | 1 only |
+
+What we saw in tests:
+
+| Engine | Download | Speed | Quality |
+|---|---|---|---|
+| **TranslateGemma-4B** | ~2.3 GB | ~2.5 s per sentence for 1 language, 4–5 s for 3 | Best: natural sentences, handles idioms |
+| **NLLB-200** | ~616 MB | Fastest; easily keeps up with 3 languages | Good, more literal |
+| **Gemma-3-1B** | ~806 MB | Fast | Weakest: sometimes answers in the wrong language. Use for 1 language only |
+
+**Speech recognition** (Whisper "small") works with every engine and needs no choice from you.
+
+## 3. First run: the AI models download once
+
+The AI models are not inside the installer. They download the first time they are needed, then stay on your computer and work offline.
+
+1. **During setup:** the installer downloads the speech model (about **182 MB**), plus FFmpeg if your computer doesn't have it. A progress bar shows how far it is. On Mac and Windows you can also choose a full preload, which downloads TranslateGemma-4B as well.
+2. **The first time you click Start with a translation engine,** that engine downloads:
+   - TranslateGemma-4B: about **2.3 GB**
+   - NLLB-200: about **616 MB**
+   - Gemma-3-1B: about **806 MB**
+
+   The video starts playing straight away, and the download progress shows as a subtitle on the video. For example: `[AI Setup] Downloading TranslateGemma-4B: 42% (985 / 2350 MB)`. Translated subtitles take over when the download is done.
+3. **After that,** the engine list shows **[Ready - Cached]** next to each engine that is already downloaded. No internet is needed any more.
+
+Keep the computer awake and online during the first download. If it is interrupted, it continues where it stopped the next time you click Start.
+
+## 4. Choosing your languages (up to 3)
+
+### During setup
+
+Setup asks: **"Which languages should subtitles be translated into? Pick up to 3."**
+
+- **Mac (.dmg):** a window asks for the languages after you choose Fast Install or Full Preload.
+- **Windows (setup .exe):** a **Subtitle languages** page in the setup wizard.
+- **Terminal (`install.sh` or `install.ps1`):** the question appears in the terminal; press Enter to keep the suggestion.
+- **Linux .deb:** this installer can't ask. Run `vlc-live-subs --install` afterwards, or set the languages in the extension.
+
+Type the language codes separated by commas, for example `en,tr,es`:
+
+| Code | Language | Code | Language | Code | Language |
+|---|---|---|---|---|---|
+| `en` | English | `fr` | French | `zh` | Chinese |
+| `de` | German | `tr` | Turkish | `ar` | Arabic |
+| `it` | Italian | `ja` | Japanese | `ru` | Russian |
+| `es` | Spanish | `ko` | Korean | `pt` | Portuguese |
+
+The extension starts with these languages. Run setup again at any time to change them, or give them directly: `vlc-live-subs --install --subtitle-langs en,tr`.
+
+### In the extension
+
+The **Subtitle Tracks** field holds the same list with `orig` in front, for example `orig,en,tr,es`:
+
+- `orig` is a track with the words as spoken, without translation. It costs almost nothing.
+- Then add **up to 3** languages to translate into. The extension refuses more than 3, because each extra language adds translation time to every sentence and most computers would fall behind the speech.
+- A language that matches the spoken language costs nothing either. For an English stream, `en` simply repeats what is said.
+
+The extension remembers what you used last time.
+
+## 5. One language is the fastest
+
+Every sentence is translated into every language on the list, one after another. One language means the least work, so subtitles arrive sooner and the computer stays cooler:
+
+- **Fastest:** `orig,tr` gives the original words plus Turkish.
+- **Balanced:** `orig,en,tr` gives two translations.
+- **Most:** `orig,en,tr,es`. Needs the recommended computer with TranslateGemma, or use NLLB.
+
+If subtitles come late, have gaps, or the fan gets loud: first remove languages, then try NLLB-200.
+
+## 6. Opening the extension and changing its settings
+
+1. Play a stream or a video file in VLC.
+2. Open the extension:
+   - **Mac:** menu **VLC → Extensions → Live AI Subtitles**
+   - **Windows and Linux:** menu **View → Live AI Subtitles**
+3. The **Live AI Subtitles** window opens:
+
+| Setting | What it does |
+|---|---|
+| **Media URL** | Filled in from what VLC is playing. You can also paste a stream address. |
+| **Spoken Audio Language** | Leave on **Auto-detect**, or pick the language that is spoken. Picking it avoids wrong guesses on short phrases. |
+| **Subtitle Tracks** | `orig` plus up to 3 languages (see section 4). |
+| **AI Translation Engine** | TranslateGemma-4B, NLLB-200 or Gemma-3-1B (see section 2). |
+| **Sync Delay Buffer (ms)** | How far the video is held back so subtitles can be ready on time. 7000 (7 s) is right for most. Use 10000 on a slower computer. |
+| **Local Service Address** | Leave as `http://127.0.0.1:8787`. |
+
+4. Click **Start Live Subtitles**. VLC restarts the video through the subtitle helper.
+
+**To change settings later:** open the extension again (step 2), change what you need, and click **Start Live Subtitles** again.
+
+If the extension is missing from the menu, quit VLC completely and open it again. If it is still missing, run the installer again.
+
+## 7. Switching subtitle languages while you watch
+
+All your languages are ready at the same time as separate subtitle tracks. You can switch between them at any moment without stopping the video:
+
+- **Mac:** menu **Subtitles → Subtitle Track →** pick **Live AI (Turkish)**, for example. Or press **S** to step through the tracks.
+- **Windows and Linux:** menu **Subtitle → Sub Track →** pick a track. Or press **V** to step through them.
+- **Windows and Linux, quick way:** right-click the video, then **Subtitle → Sub Track**.
+
+The tracks are named after their language, for example **Live AI (English) - [English]**. **Live AI (Original - as spoken)** shows the original words.
+
+![Switching subtitle languages in VLC](assets/switch-languages.gif)
+
+## 8. Video files
+
+Live AI Subtitles also works with video files on your computer:
+
+- Subtitles appear only when they are **in sync** with the picture. A subtitle that would come late is left out.
+- The first 20–30 seconds may have no subtitles while the AI models load. After that, the helper reads the speech ahead of the picture, and subtitles keep up.
+- With 3 languages, a sentence is sometimes skipped to stay in sync. Fewer languages means fewer skips.
+
+## 9. Troubleshooting
+
+| Problem | What to do |
+|---|---|
+| *"Background service offline"* in the extension | Run the installer again. It restarts the helper. |
+| No subtitles at first | Normal for the first seconds, or while a model downloads (progress shows on the video). |
+| Subtitles late or with gaps | Use fewer languages (section 5), then try NLLB-200. On live streams, raise the delay to 10000. |
+| Wrong language recognised | Set **Spoken Audio Language** instead of Auto-detect. |
+| Video stutters | Close other heavy apps, use fewer languages, or switch to NLLB-200. |
+| Remove everything | Mac and Linux: `vlc-live-subs --uninstall`. Windows: Settings → Apps → VLC Live AI Subtitles → Uninstall. |
+
+Questions or problems: [open an issue on GitHub](https://github.com/erdemozkan/vlc-live-subs/issues).

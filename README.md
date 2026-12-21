@@ -6,6 +6,8 @@ Cross-platform, 100% offline **VLC Live AI Subtitles Extension & On-Demand Rust 
   <img src="assets/demo.gif" alt="vlc-live-subs live multi-track VLC demo" width="640" />
 </p>
 
+**[User manual](MANUAL.md)**: what your computer needs, which AI model to pick, choosing up to 3 languages, and switching subtitles while you watch ([also on the web](https://bristolwrites.com/vlclivesubs/manual/)).
+
 ---
 
 ## 1-Click Install (macOS, Windows & Linux)
@@ -23,7 +25,7 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
     irm https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.ps1 | iex
     ```
 - **Linux (Ubuntu, Debian, Fedora, Arch, Mint — x86-64 & ARM64 — Native, Snap & Flatpak VLC):**
-  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.0_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
+  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.1_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
     ```bash
     curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
@@ -34,8 +36,10 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
 2. Open the extension from VLC's menu bar:
    - **macOS:** `VLC → Extensions → Live AI Subtitles`
    - **Windows & Linux:** `View → Live AI Subtitles`
-3. Pick your subtitle tracks (e.g. `orig,en,tr,es`) and translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
-4. Switch languages anytime from VLC's native **Subtitles → Sub Track** menu.
+3. Pick your subtitle tracks: `orig` plus up to 3 languages, e.g. `orig,en,tr,es` (setup asks for your preferred languages, and the extension remembers your last choice). Then pick a translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
+4. Switch languages anytime from VLC's native **Subtitles → Subtitle Track** menu (macOS; press `S`) or **Subtitle → Sub Track** (Windows & Linux; press `V`).
+
+<p align="center"><img src="assets/switch-languages.gif" alt="Switching live subtitles from the original Spanish to English, then Turkish, in VLC" width="520" /></p>
 
 > **Smart 2-Stage AI Model Download & Live Progress:**
 > 1. **During Install (`--install` / `.dmg` / `.exe` / `.deb`):** The installer pre-downloads `ffmpeg` (if missing) and the lightweight **Core Speech AI** (`Silero VAD` + `Whisper small`, `~182 MB`) with a **live `% + MB/s` progress bar** (macOS `.dmg` and Windows Setup `.exe` also offer a 1-click *Full Offline Preload* option).
@@ -69,7 +73,7 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
     2. **Pre-allocated F16 KV cache + system-prompt KV prefix reuse + `LAST_ONLY` final-layer prefill** (**~68% faster prefill** on every subtitle cue).
     3. **Exact GGUF-header memory fit guard + 16 MiB paced sliced uploads** — verifies live RAM headroom before allocating a single GPU buffer.
     4. **1-Pass, Zero-Alloc Decode** — hardware `subgroupShuffleXor` WGSL kernels (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`), 64×32 register-tiled batched prefill, dynamic-offset bind groups, and 4-byte GPU argmax readback.
-- **Dynamic Single-GPU-Owner Hardware Safety:** When an LLM stream starts, the service automatically moves Whisper to 4 P-core CPU threads so two GPU frameworks never compete for unified/VRAM memory.
+- **GPU Sharing:** On Apple Silicon, Whisper stays on Metal next to the LLM (unified memory), with one Whisper working state per stream. On Windows and Linux, when an LLM stream starts, Whisper moves to CPU threads so two GPU frameworks never compete for VRAM.
 
 ---
 
@@ -137,7 +141,7 @@ http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%
 | :--- | :--- |
 | [`src/main.rs`](src/main.rs) | CLI, `--service` on-demand lifecycle & 180s idle auto-unloader, dynamic GPU/CPU ASR switching, HTTP routes |
 | [`src/installer.rs`](src/installer.rs) | Cross-platform `--install` / `--uninstall` (macOS LaunchAgent, Windows `HKCU\...\Run` + hidden VBS, Linux `systemd --user` + Flatpak/Snap VLC) & auto-`ffmpeg` downloader |
-| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.0`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
+| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.1`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
 | [`src/pipeline.rs`](src/pipeline.rs) | Dual-output `ffmpeg` stream-copy + 16 kHz PCM tee, `<= 2.5 Mbps` HLS resolver, 10 s HLS pacer |
 | [`src/fmp4.rs`](src/fmp4.rs) | Pure-Rust fMP4 `moov` rewriter + multi-track `tx3g` subtitle fragment injector |
 | [`src/ebml.rs`](src/ebml.rs) | Pure-Rust Matroska/EBML subtitle injector (`/stream.mkv`, `/test.mkv`) |

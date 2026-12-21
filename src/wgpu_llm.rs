@@ -961,6 +961,11 @@ impl WgpuLlmEngine {
                 break;
             }
             generated.push(next_token);
+            if let Some(keep) = repetition_start(&generated) {
+                // Greedy decoding fell into a loop ("o, o, o, ..."): drop the repeats and stop.
+                generated.truncate(keep);
+                break;
+            }
             if pos + 1 >= MAX_SEQ_LEN {
                 break;
             }
@@ -1919,4 +1924,45 @@ fn build_pipelines(
         ),
         use_subgroups,
     })
+}
+
+/// If the tail of `tokens` is one short pattern (1 to 8 tokens) repeated at least 5 times in a row,
+/// the length to keep: everything before the loop plus one copy of the pattern.
+pub(crate) fn repetition_start(tokens: &[u32]) -> Option<usize> {
+    for period in 1..=8usize {
+        // Single tokens repeat legitimately ("1000000" is one token per digit), so a 1-token
+        // loop needs 12 copies; longer units need 5 copies spanning at least 10 tokens.
+        let repeats = if period == 1 { 12 } else { 5.max(10usize.div_ceil(period)) };
+        let need = period * repeats;
+        if tokens.len() < need {
+            break;
+        }
+        let tail = &tokens[tokens.len() - need..];
+        let unit = &tail[..period];
+        if tail.chunks(period).all(|c| c == unit) {
+            return Some(tokens.len() - need + period);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod repetition_tests {
+    use super::repetition_start;
+
+    #[test]
+    fn loops_are_cut_and_normal_text_is_left_alone() {
+        // "O , o , o , o , o , o" style loop with a 2-token unit after a normal start.
+        let mut t = vec![10, 11, 12];
+        for _ in 0..6 {
+            t.extend([20, 21]);
+        }
+        // 15 tokens; the last 10 are 5 copies of [20, 21]: keep what precedes them plus one copy.
+        assert_eq!(repetition_start(&t), Some(7));
+        assert_eq!(repetition_start(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+        assert_eq!(repetition_start(&[1, 0, 0, 0, 0, 0, 0, 0]), None, "digits of a number are not a loop");
+        let mut zeros = vec![1];
+        zeros.extend([0; 12]);
+        assert_eq!(repetition_start(&zeros), Some(2), "12 identical tokens are");
+    }
 }

@@ -49,6 +49,123 @@ pub fn app_home_dir() -> Result<PathBuf> {
     }
 }
 
+/// Most translated subtitle languages one stream should carry. Each extra language costs
+/// translation time on every sentence; above 3 most computers fall behind the speech.
+pub const MAX_SUBTITLE_LANGS: usize = 3;
+
+/// The subtitle languages offered during setup (the same list as the VLC extension).
+pub const SUBTITLE_LANG_CHOICES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("de", "German"),
+    ("it", "Italian"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("tr", "Turkish"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh", "Chinese"),
+    ("ar", "Arabic"),
+    ("ru", "Russian"),
+    ("pt", "Portuguese"),
+];
+
+pub const DEFAULT_PREFERRED_LANGS: &str = "en,tr,es";
+
+/// Turns "EN, tr es" into "en,tr,es": 1 to 3 known languages, no repeats (`orig` is implied).
+pub fn normalize_preferred_langs(spec: &str) -> Result<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for token in spec.split([',', ' ', ';']).map(str::trim).filter(|t| !t.is_empty()) {
+        let lower = token.to_ascii_lowercase();
+        if lower == "orig" {
+            continue;
+        }
+        let Some((code, _)) = SUBTITLE_LANG_CHOICES
+            .iter()
+            .find(|(c, n)| *c == lower || n.eq_ignore_ascii_case(token))
+        else {
+            bail!(
+                "unknown language `{token}` (choose from: {})",
+                SUBTITLE_LANG_CHOICES.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(", ")
+            );
+        };
+        if !out.contains(code) {
+            out.push(code);
+        }
+    }
+    if out.is_empty() {
+        bail!("choose at least one language");
+    }
+    if out.len() > MAX_SUBTITLE_LANGS {
+        bail!("choose at most {MAX_SUBTITLE_LANGS} languages (you chose {})", out.len());
+    }
+    Ok(out.join(","))
+}
+
+fn preferred_langs_path() -> Result<PathBuf> {
+    Ok(app_home_dir()?.join("preferred-languages.txt"))
+}
+
+/// The subtitle languages picked during setup, if any (the VLC extension starts with these).
+pub fn load_preferred_langs() -> Option<String> {
+    let raw = std::fs::read_to_string(preferred_langs_path().ok()?).ok()?;
+    normalize_preferred_langs(raw.trim()).ok()
+}
+
+fn save_preferred_langs(langs: &str) -> Result<()> {
+    let path = preferred_langs_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, format!("{langs}\n"))
+        .with_context(|| format!("failed to save {}", path.display()))
+}
+
+/// Asks in the terminal which languages to translate into; Enter keeps `current`.
+fn ask_preferred_langs(current: &str) -> String {
+    use std::io::{BufRead, Write};
+    println!("Which languages should subtitles be translated into? Pick up to {MAX_SUBTITLE_LANGS}.");
+    println!("  One language keeps things fastest; 3 needs a recent computer (see the user manual).");
+    println!(
+        "  Choices: {}",
+        SUBTITLE_LANG_CHOICES
+            .iter()
+            .map(|(c, n)| format!("{c}={n}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+    );
+    let stdin = std::io::stdin();
+    for _ in 0..5 {
+        print!("Subtitle languages [{current}]: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+            return current.to_string();
+        }
+        if line.trim().is_empty() {
+            return current.to_string();
+        }
+        match normalize_preferred_langs(&line) {
+            Ok(langs) => return langs,
+            Err(err) => println!("  {err}"),
+        }
+    }
+    current.to_string()
+}
+
+/// Settles the preferred subtitle languages for `--install`: given on the command line, asked in
+/// an interactive terminal, or kept from an earlier install (default en,tr,es).
+fn choose_preferred_langs(requested: Option<&str>, interactive: bool) -> Result<String> {
+    if let Some(spec) = requested {
+        return normalize_preferred_langs(spec).context("--subtitle-langs");
+    }
+    let current = load_preferred_langs().unwrap_or_else(|| DEFAULT_PREFERRED_LANGS.to_string());
+    if interactive {
+        Ok(ask_preferred_langs(&current))
+    } else {
+        Ok(current)
+    }
+}
+
 pub fn app_bin_dir() -> Result<PathBuf> {
     Ok(app_home_dir()?.join("bin"))
 }
@@ -368,6 +485,8 @@ pub struct InstallOptions {
     pub skip_model_prefetch: bool,
     pub prefetch_translator: Option<String>,
     pub progress_file: Option<PathBuf>,
+    /// Preferred subtitle languages (`--subtitle-langs en,tr`); asked for when not given.
+    pub preferred_langs: Option<String>,
 }
 
 impl Default for InstallOptions {
@@ -378,6 +497,7 @@ impl Default for InstallOptions {
             skip_model_prefetch: false,
             prefetch_translator: None,
             progress_file: None,
+            preferred_langs: None,
         }
     }
 }
@@ -392,6 +512,12 @@ impl Default for InstallOptions {
 pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<()> {
     println!("=== Installing VLC Live AI Subtitles (v{}) ===", env!("CARGO_PKG_VERSION"));
     println!("This setup configures your VLC Extension, background AI helper, FFmpeg, and Core Speech AI.\n");
+
+    // Ask first, so nobody has to wait through the downloads to answer.
+    let interactive = opts.progress_file.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let preferred_langs = choose_preferred_langs(opts.preferred_langs.as_deref(), interactive)?;
+    save_preferred_langs(&preferred_langs)?;
+    println!("Subtitle languages: {preferred_langs} (change them any time in the VLC extension)\n");
 
     configure_installer_progress(
         true,
@@ -969,6 +1095,15 @@ fn stop_and_remove_service() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_languages_are_validated_and_capped_at_three() {
+        assert_eq!(normalize_preferred_langs("EN, tr es").unwrap(), "en,tr,es");
+        assert_eq!(normalize_preferred_langs("orig,turkish,tr").unwrap(), "tr");
+        assert!(normalize_preferred_langs("en,tr,es,de").is_err(), "more than 3");
+        assert!(normalize_preferred_langs("en,xx").is_err(), "unknown code");
+        assert!(normalize_preferred_langs(" , ").is_err(), "none");
+    }
 
     #[test]
     fn extracts_only_the_named_ffmpeg_entry_from_a_zip() {

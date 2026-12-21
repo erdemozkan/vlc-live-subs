@@ -81,4 +81,10 @@ echo "Checksum verified."
 
 tar -xzf "$TMP_DIR/$ASSET" -C "$TMP_DIR"
 chmod +x "$TMP_DIR/vlc-live-subs"
-"$TMP_DIR/vlc-live-subs" --install "$@"
+# When piped from curl, stdin is the script itself: answer setup's questions (subtitle
+# languages) from the terminal instead, if there is one.
+if [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+    "$TMP_DIR/vlc-live-subs" --install "$@" </dev/tty
+else
+    "$TMP_DIR/vlc-live-subs" --install "$@"
+fi

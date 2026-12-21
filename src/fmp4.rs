@@ -362,9 +362,14 @@ fn build_tx3g_trak(track_id: u32, language: &str, name: &str) -> Vec<u8> {
     mdia_body.extend_from_slice(&minf);
     let mdia = make_box(b"mdia", &mdia_body);
 
+    // udta/name: the track title players show in their subtitle menu (VLC reads it as the
+    // track description, so the menu says "Live AI (Turkish)" rather than just "Track 2").
+    let udta = make_box(b"udta", &make_box(b"name", name.as_bytes()));
+
     let mut trak_body = Vec::new();
     trak_body.extend_from_slice(&tkhd);
     trak_body.extend_from_slice(&mdia);
+    trak_body.extend_from_slice(&udta);
     make_box(b"trak", &trak_body)
 }
 

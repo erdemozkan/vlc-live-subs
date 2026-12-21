@@ -156,6 +156,10 @@ struct Cli {
     #[arg(long)]
     prefetch_translator: Option<String>,
 
+    /// Preferred subtitle languages for `--install`, up to 3 (e.g. `en,tr,es`); asked when not given
+    #[arg(long)]
+    subtitle_langs: Option<String>,
+
     /// Optional progress status file (`PCT\tTITLE\tDETAIL`) updated live during `--install` for GUI installer wrappers
     #[arg(long)]
     progress_file: Option<PathBuf>,
@@ -446,6 +450,8 @@ struct HealthResponse {
     cached_models: CachedModelsStatus,
     default_tracks: Vec<String>,
     delay_ms: u64,
+    /// Subtitle languages picked during setup ("en,tr,es"); the VLC extension starts with these.
+    preferred_langs: String,
 }
 
 #[derive(Serialize)]
@@ -498,6 +504,7 @@ async fn main() -> Result<()> {
             skip_model_prefetch: cli.skip_model_prefetch,
             prefetch_translator: cli.prefetch_translator.clone(),
             progress_file: cli.progress_file.clone(),
+            preferred_langs: cli.subtitle_langs.clone(),
         };
         run_full_install(LUA_EXTENSION_SOURCE, opts).await?;
         return Ok(());
@@ -561,7 +568,7 @@ async fn main() -> Result<()> {
     // In direct CLI mode (not `--service`), pre-warm models eagerly for instant first stream;
     // in `--service` mode, stay at ~5 MB RAM & 0 MB GPU until VLC actually opens a stream!
     if !cli.service {
-        let want_whisper_gpu = default_translator_kind != "llm";
+        let want_whisper_gpu = gpu_shared_by_whisper_and_llm() || default_translator_kind != "llm";
         let _ = asr.get_or_load(want_whisper_gpu, 0).await?;
         if default_tracks.iter().any(|t| t.target_lang.is_some()) {
             if default_translator_kind == "llm" {
@@ -670,6 +677,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
             .map(|t| t.name.clone())
             .collect(),
         delay_ms: state.base_config.delay_ms,
+        preferred_langs: installer::load_preferred_langs()
+            .unwrap_or_else(|| installer::DEFAULT_PREFERRED_LANGS.to_string()),
     })
 }
 
@@ -717,7 +726,7 @@ fn parse_subtitle_tracks(spec: &str, src_lang: Option<&str>) -> Vec<SubtitleTrac
                     to_iso639_2(src),
                     format!("Live AI (Original - {})", display_name(src)),
                 ),
-                None => ("und".to_string(), "Live AI (Original)".to_string()),
+                None => ("und".to_string(), "Live AI (Original - as spoken)".to_string()),
             };
             tracks.push(SubtitleTrackConfig {
                 target_lang: None,
@@ -737,7 +746,7 @@ fn parse_subtitle_tracks(spec: &str, src_lang: Option<&str>) -> Vec<SubtitleTrac
         tracks.push(SubtitleTrackConfig {
             target_lang: None,
             iso639_2: src_lang.map(to_iso639_2).unwrap_or_else(|| "und".to_string()),
-            name: "Live AI (Original)".to_string(),
+            name: "Live AI (Original - as spoken)".to_string(),
         });
     }
     tracks
@@ -751,6 +760,15 @@ async fn resolve_ffmpeg_for_stream(state: &AppState) -> Result<String> {
     let resolved = ensure_ffmpeg_ready(&state.base_config.ffmpeg_bin).await?;
     *guard = Some(resolved.clone());
     Ok(resolved)
+}
+
+/// Whether Whisper may stay on the GPU while the `wgpu` LLM uses it too. On Apple Silicon the GPU
+/// shares the machine's memory and Metal runs both side by side, so Whisper keeps its GPU speed
+/// (several times faster than the CPU) instead of being moved to 4 CPU threads, which cannot keep
+/// up with live speech. Elsewhere a discrete GPU's own memory may not hold both, so Whisper still
+/// moves to the CPU while an LLM is loaded.
+fn gpu_shared_by_whisper_and_llm() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
 }
 
 async fn load_ai_bundle_for_stream(
@@ -767,7 +785,8 @@ async fn load_ai_bundle_for_stream(
     if !use_llm && state.llm_translator.is_loaded() && active_before_start == 0 {
         state.llm_translator.unload().await;
     }
-    let want_whisper_gpu = !use_llm && !state.llm_translator.is_loaded();
+    let want_whisper_gpu =
+        gpu_shared_by_whisper_and_llm() || (!use_llm && !state.llm_translator.is_loaded());
     let (transcriber, vad_path, _) = state
         .asr
         .get_or_load(want_whisper_gpu, active_before_start)
@@ -775,7 +794,7 @@ async fn load_ai_bundle_for_stream(
 
     let translator: Option<Arc<dyn SubtitleTranslator>> = if needs_translator {
         if use_llm {
-            if state.asr.uses_gpu() {
+            if state.asr.uses_gpu() && !gpu_shared_by_whisper_and_llm() {
                 anyhow::bail!(
                     "refusing to activate GPU LLM while Whisper currently owns the GPU; stop the active stream first"
                 );
@@ -849,7 +868,7 @@ async fn prepare_stream_config(
                     track.name = format!("Live AI (Original - {})", display_name(src));
                 } else {
                     track.iso639_2 = "und".to_string();
-                    track.name = "Live AI (Original)".to_string();
+                    track.name = "Live AI (Original - as spoken)".to_string();
                 }
             }
         }
@@ -890,10 +909,12 @@ async fn prepare_stream_config(
 fn validate_stream_query(q: &StreamQuery) -> Result<String, Response> {
     let url = validate_source_url(&q.url).map_err(|msg| (StatusCode::BAD_REQUEST, msg).into_response())?;
     if let Some(ref m) = q.llm_model {
-        if !m.trim().is_empty() && !models::is_llm_alias(m) {
+        let m = m.trim();
+        let local_gguf = m.to_ascii_lowercase().ends_with(".gguf") && std::path::Path::new(m).is_file();
+        if !m.is_empty() && !models::is_llm_alias(m) && !local_gguf {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "llm_model must be a built-in model name (gemma3-1b, gemma3-4b, translategemma-4b, qwen2.5-3b, qwen3-4b)",
+                "llm_model must be a built-in model name (gemma3-1b, gemma3-4b, translategemma-4b, qwen2.5-3b, qwen3-4b) or a local .gguf file",
             )
                 .into_response());
         }
@@ -961,7 +982,7 @@ async fn start_test_stream(state: AppState, q: TestQuery, mkv: bool) -> Response
     });
 
     let source = SourceSpec::TestPattern {
-        duration_secs: Some(q.duration.unwrap_or(MAX_TEST_DURATION_SECS).clamp(1, MAX_TEST_DURATION_SECS)),
+        duration_secs: q.duration.map(|d| d.clamp(1, MAX_TEST_DURATION_SECS)),
     };
     let ai_init = PipelineAiInit::Loading(rx);
     if mkv {
@@ -1171,48 +1192,48 @@ async fn run_translator_benchmark(
     Ok(())
 }
 
-/// Accept only what VLC hands the extension for real media: an `http(s)://` stream, a
-/// `file://` URI or an absolute local path. Everything else (ffmpeg's `concat:`, `subfile:`,
-/// `tcp://…?listen`, `pipe:` and other protocols, relative paths) is refused, so a request can
-/// never make ffmpeg listen on a port, run a pipe, or splice files together.
+/// Stream types ffmpeg can open that VLC users play: everything v1.1.0 accepted.
+const STREAM_SCHEMES: &[&str] = &[
+    "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "rtmpt", "rtmpts", "rtmpe", "rtmpte", "srt",
+    "udp", "rtp", "tcp", "tls", "mms", "mmsh", "mmst", "ftp", "sftp", "smb", "hls",
+];
+
+/// Accept every source v1.1.0 played (web and network streams of any kind, with or without a
+/// user name and password, `file://` URIs and local paths), and refuse only what turns ffmpeg
+/// against the machine: `concat:`, `subfile:`, `pipe:` and other non-stream protocols, and
+/// addresses that make ffmpeg listen on a port for someone else to connect to.
 fn validate_source_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("url is required".to_string());
     }
-    if raw.len() > 8192 || raw.chars().any(|c| c.is_control()) {
-        return Err("url is too long or contains control characters".to_string());
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("url contains control characters".to_string());
     }
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        let host = raw
-            .split_once("://")
-            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
-            .unwrap_or("");
-        if host.is_empty() || host.contains('@') {
-            return Err("url must have a host and no user name or password".to_string());
-        }
-        return Ok(raw.to_string());
+    if lower.starts_with("file://") {
+        return Ok(normalize_source_url(raw));
     }
-    let local = if lower.starts_with("file://") {
-        normalize_source_url(raw)
-    } else if lower.contains("://") || (raw.contains(':') && !looks_like_windows_drive(raw)) {
-        return Err("only http://, https://, file:// or a local file path can be played".to_string());
-    } else {
-        raw.to_string()
+    let Some(scheme) = url_scheme(&lower) else {
+        return Ok(raw.to_string()); // a plain local path, as before
     };
-    if !std::path::Path::new(&local).is_absolute() {
-        return Err("a local file must be given as an absolute path".to_string());
+    if !STREAM_SCHEMES.contains(&scheme) {
+        return Err(format!("`{scheme}:` sources are not supported"));
     }
-    if local.contains('|') {
-        return Err("local file path contains an unsupported character".to_string());
+    let query = lower.split_once('?').map(|(_, q)| q).unwrap_or("");
+    if query.contains("listen") || query.contains("mode=listener") {
+        return Err("sources that listen for incoming connections are not supported".to_string());
     }
-    Ok(local)
+    Ok(raw.to_string())
 }
 
-fn looks_like_windows_drive(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+/// The `scheme` of `scheme:...`, or `None` for a plain path (including `C:\...` on Windows).
+fn url_scheme(lower: &str) -> Option<&str> {
+    let (scheme, _) = lower.split_once(':')?;
+    let valid = scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then_some(scheme)
 }
 
 /// The service only ever talks to VLC on this machine. Refuse anything a web page could send:
@@ -1322,19 +1343,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_urls_allow_only_streams_and_local_files() {
-        assert!(validate_source_url("https://example.com/live/index.m3u8").is_ok());
-        assert!(validate_source_url("http://example.com/a.mp4").is_ok());
+    fn source_urls_accept_everything_v110_played_except_dangerous_forms() {
+        for ok in [
+            "https://example.com/live/index.m3u8",
+            "http://user:pass@iptv.example.com:8080/live/1.ts",
+            "rtsp://192.168.1.20:554/stream1",
+            "rtmp://live.example.com/app/key",
+            "srt://example.com:9000",
+            "udp://@239.0.0.1:1234",
+            "ftp://example.com/a.mp4",
+            "/Users/me/Movies/clip.mkv",
+            "C:\\Videos\\clip.mp4",
+            "Movies/relative.mp4",
+        ] {
+            assert!(validate_source_url(ok).is_ok(), "should accept {ok:?}");
+        }
         assert_eq!(validate_source_url("file:///tmp/a%20b.mp4").unwrap(), "/tmp/a b.mp4");
-        assert!(validate_source_url("/Users/me/Movies/clip.mkv").is_ok());
         for bad in [
             "concat:/etc/passwd|/etc/hosts",
             "subfile:,start,0,end,10,:/etc/passwd",
-            "tcp://0.0.0.0:9999?listen=1",
             "pipe:0",
-            "ftp://example.com/a.mp4",
-            "relative/clip.mp4",
-            "https://user:pw@example.com/a.m3u8",
+            "tcp://0.0.0.0:9999?listen=1",
+            "srt://:9000?mode=listener",
             "",
         ] {
             assert!(validate_source_url(bad).is_err(), "should refuse {bad:?}");

@@ -9,7 +9,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::languages::{display_name, find_language};
 use crate::models::{LlmModelFiles, ensure_llm_model_ready};
 use crate::translator::{BoxFuture, SubtitleTranslator};
-use crate::wgpu_llm::{PromptStyle, WgpuLlmEngine};
+use crate::wgpu_llm::{MAX_SEQ_LEN, PromptStyle, WgpuLlmEngine};
 
 struct LoadedLlm {
     engine: WgpuLlmEngine,
@@ -140,9 +140,13 @@ impl WgpuLlmTranslator {
 
         let translated_unique = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
             let t0 = Instant::now();
-            let mut guard = inner
-                .lock()
-                .map_err(|_| anyhow::anyhow!("LLM translator mutex poisoned"))?;
+            // A panic in an earlier translation must not disable translation for good: every
+            // call starts a fresh prompt, so the engine is safe to reuse.
+            let mut guard = inner.lock().unwrap_or_else(|poisoned| {
+                tracing::warn!("recovering the LLM translator after an earlier failure");
+                inner.clear_poison();
+                poisoned.into_inner()
+            });
 
             let prompt = build_chat_prompt(
                 &input,
@@ -156,12 +160,33 @@ impl WgpuLlmTranslator {
                 .tokenizer
                 .encode(prompt.as_str(), true)
                 .map_err(|e| anyhow::anyhow!("LLM tokenizer encode failed: {e}"))?;
-            let prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
+            let mut prompt_tokens: Vec<u32> = encoding.get_ids().to_vec();
             if prompt_tokens.is_empty() {
                 bail!("LLM tokenizer produced empty prompt");
             }
 
-            let max_new_tokens = (unique_targets.len() * 44).clamp(44, 152);
+            let wanted_new = (unique_targets.len() * 44).clamp(44, 152);
+            let mut ctx_for_retry: &[String] = &ctx_lines;
+            // A long sentence plus the previous lines as context can overflow the model's
+            // window: drop the context first, then shorten the answer budget to what fits.
+            if prompt_tokens.len() + wanted_new >= MAX_SEQ_LEN && !ctx_lines.is_empty() {
+                let bare = build_chat_prompt(
+                    &input,
+                    &src_name,
+                    &unique_targets,
+                    &[],
+                    guard.engine.prompt_style(),
+                );
+                if let Ok(enc) = guard.tokenizer.encode(bare.as_str(), true) {
+                    prompt_tokens = enc.get_ids().to_vec();
+                    ctx_for_retry = &[];
+                }
+            }
+            let room = MAX_SEQ_LEN.saturating_sub(prompt_tokens.len() + 1);
+            if room < 16 {
+                bail!("sentence too long for the LLM window ({} tokens)", prompt_tokens.len());
+            }
+            let max_new_tokens = wanted_new.min(room);
             let stop_tokens = guard.stop_tokens.clone();
             let (generated, reused, prefill_ms, decode_ms) =
                 guard
@@ -181,11 +206,46 @@ impl WgpuLlmTranslator {
                 0.0
             };
 
-            let parsed = if unique_targets.len() == 1 {
+            let mut parsed = if unique_targets.len() == 1 {
                 vec![clean_single_line(&raw_output)]
             } else {
                 parse_multilang_output(&raw_output, &unique_targets)
             };
+            parsed.resize(unique_targets.len(), String::new());
+
+            // A language the combined answer left out, wrote in a loop, or just copied from the
+            // source gets one more try on its own (short prompt, one line); if that fails too the
+            // caller shows the original sentence, as before.
+            for (i, target) in unique_targets.iter().enumerate() {
+                if !needs_retry(&parsed[i], &input) {
+                    continue;
+                }
+                let one = std::slice::from_ref(target);
+                let prompt = build_chat_prompt(
+                    &input,
+                    &src_name,
+                    one,
+                    ctx_for_retry,
+                    guard.engine.prompt_style(),
+                );
+                let Ok(encoding) = guard.tokenizer.encode(prompt.as_str(), true) else {
+                    continue;
+                };
+                let ids: Vec<u32> = encoding.get_ids().to_vec();
+                let room = MAX_SEQ_LEN.saturating_sub(ids.len() + 1).min(64);
+                if room < 16 {
+                    continue;
+                }
+                let Ok((retry_tokens, ..)) = guard.engine.generate(&ids, room, &stop_tokens) else {
+                    continue;
+                };
+                if let Ok(text) = guard.tokenizer.decode(&retry_tokens, true) {
+                    let line = clean_single_line(&text);
+                    let retried_ok = !needs_retry(&line, &input);
+                    tracing::info!(target = %target.0, retried_ok, "retried one subtitle language on its own");
+                    parsed[i] = if retried_ok { line } else { String::new() };
+                }
+            }
 
             tracing::debug!(
                 model = %guard.label,
@@ -560,6 +620,60 @@ fn build_chat_prompt(
     }
 }
 
+/// A translated line that is missing, stuck in a loop, or identical to the source sentence.
+fn needs_retry(line: &str, source: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || looks_repetitive(line) {
+        return true;
+    }
+    // A copy of a sentence with real words in it (not "OK.", names, scores or numbers, which
+    // legitimately stay the same in every language).
+    let letters = source.chars().filter(|c| c.is_alphabetic()).count();
+    letters >= 12 && !mostly_names_or_numbers(source) && line.eq_ignore_ascii_case(source.trim())
+}
+
+/// "Manchester United vs Liverpool", "NASA 2027": most words capitalised or numeric.
+fn mostly_names_or_numbers(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    let named = words
+        .iter()
+        .filter(|w| w.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit()))
+        .count();
+    named * 3 >= words.len() * 2
+}
+
+/// "o, o, o, o, o" or "the the the the the": one word making up most of a long line.
+fn looks_repetitive(line: &str) -> bool {
+    let words: Vec<String> = line
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 6 {
+        return false;
+    }
+    let mut best = 0;
+    for w in &words {
+        best = best.max(words.iter().filter(|x| *x == w).count());
+    }
+    if best * 2 > words.len() {
+        return true;
+    }
+    // A phrase going round in circles: the same 3 words in a row appearing 3 or more times
+    // ("...and the former president of Turkey, and the former president of Turkey, and...").
+    let trigrams: Vec<&[String]> = words.windows(3).collect();
+    trigrams
+        .iter()
+        .any(|t| trigrams.iter().filter(|u| u == &t).count() >= 3)
+}
+
 fn clean_single_line(raw: &str) -> String {
     let trimmed = raw
         .trim()
@@ -576,14 +690,13 @@ fn clean_single_line(raw: &str) -> String {
 
 fn strip_wrapping_quotes(s: &str) -> &str {
     let s = s.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"'))
-            || (s.starts_with('“') && s.ends_with('”')))
-    {
-        s[1..s.len() - 1].trim()
-    } else {
-        s
+    // Curly quotes are 3 bytes in UTF-8: strip by character, never by byte index.
+    for (open, close) in [('"', '"'), ('“', '”'), ('«', '»'), ('„', '“')] {
+        if let Some(inner) = s.strip_prefix(open).and_then(|r| r.strip_suffix(close)) {
+            return inner.trim();
+        }
     }
+    s
 }
 
 fn parse_multilang_output(raw: &str, targets: &[(String, String)]) -> Vec<String> {
@@ -630,5 +743,31 @@ mod tests {
         assert_eq!(parsed[0], "Alman malı.");
         assert_eq!(parsed[1], "Hecho en Alemania.");
         assert_eq!(parsed[2], "Hergestellt in Deutschland.");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{looks_repetitive, needs_retry};
+
+    #[test]
+    fn bad_lines_are_retried_and_good_ones_kept() {
+        assert!(looks_repetitive("O, o, o, o, o, o, o, o, o, o"));
+        assert!(!looks_repetitive("İnsanların çevreleriyle etkileşim kurmanın yeni yollarını bulmak."));
+        let src = "People have started making bioenzyme or somebody will...";
+        assert!(needs_retry("", src));
+        assert!(needs_retry(src, src), "a copy of the source is not a translation");
+        assert!(!needs_retry("İnsanlar biyoenzim yapmaya başladı...", src));
+        assert!(!needs_retry("R.C.", "R.C."), "short names and initials may stay as they are");
+        assert!(!needs_retry("OK.", "OK."));
+        assert_eq!(super::strip_wrapping_quotes("“Seeing that I could do it.”"), "Seeing that I could do it.");
+        assert_eq!(super::strip_wrapping_quotes("\"Hola\""), "Hola");
+        assert_eq!(super::strip_wrapping_quotes("“"), "“");
+        assert_eq!(super::strip_wrapping_quotes("«Merhaba»"), "Merhaba");
+        assert!(looks_repetitive(
+            "president of Turkey, and the former president of Turkey, and the former president of Turkey"
+        ));
+        assert!(!looks_repetitive("The United States had offered Nicolás Maduro asylum in Turkey."));
+        assert!(!needs_retry("Manchester United vs Liverpool", "Manchester United vs Liverpool"));
     }
 }

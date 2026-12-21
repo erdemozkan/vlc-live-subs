@@ -2,7 +2,7 @@
 ; Builds a 1-click user-mode `vlc-live-subs-windows-x86_64-setup.exe` (no UAC admin prompt needed)
 ; with live download progress for Core Speech AI (~182 MB) and optional full offline preload.
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #ifndef MyBinPath
   #define MyBinPath "..\..\target\release\vlc-live-subs.exe"
@@ -40,9 +40,77 @@ Name: "preload_nllb"; Description: "Also pre-download NLLB-200 Fast CPU Translat
 Source: "{#MyBinPath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Run]
-Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install"; StatusMsg: "Downloading Core Speech AI (~182 MB) and configuring VLC Extension (see progress window)..."; Tasks: not preload_gemma and not preload_nllb; Flags: waituntilterminated
-Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --prefetch-translator translategemma-4b"; StatusMsg: "Downloading Core Speech AI + TranslateGemma-4B (~2.5 GB) (see live progress window)..."; Tasks: preload_gemma; Flags: waituntilterminated
-Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --prefetch-translator nllb"; StatusMsg: "Downloading Core Speech AI + NLLB-200 (~800 MB) (see live progress window)..."; Tasks: preload_nllb and not preload_gemma; Flags: waituntilterminated
+Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --subtitle-langs {code:GetSubtitleLangs}"; StatusMsg: "Downloading Core Speech AI (~182 MB) and configuring VLC Extension (see progress window)..."; Tasks: not preload_gemma and not preload_nllb; Flags: waituntilterminated
+Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --subtitle-langs {code:GetSubtitleLangs} --prefetch-translator translategemma-4b"; StatusMsg: "Downloading Core Speech AI + TranslateGemma-4B (~2.5 GB) (see live progress window)..."; Tasks: preload_gemma; Flags: waituntilterminated
+Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --subtitle-langs {code:GetSubtitleLangs} --prefetch-translator nllb"; StatusMsg: "Downloading Core Speech AI + NLLB-200 (~800 MB) (see live progress window)..."; Tasks: preload_nllb and not preload_gemma; Flags: waituntilterminated
 
 [UninstallRun]
 Filename: "{app}\vlc-live-subs.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallVLCLiveSubs"
+
+[Code]
+const
+  KnownLangs = ',en,de,it,es,fr,tr,ja,ko,zh,ar,ru,pt,';
+var
+  LangPage: TInputQueryWizardPage;
+
+procedure InitializeWizard;
+begin
+  LangPage := CreateInputQueryPage(wpSelectTasks,
+    'Subtitle languages',
+    'Which languages should subtitles be translated into?',
+    'Pick up to 3, separated by commas. One language keeps things fastest; you can change this any time in the VLC extension.'#13#10#13#10 +
+    'en English, de German, it Italian, es Spanish, fr French, tr Turkish, ja Japanese, ko Korean, zh Chinese, ar Arabic, ru Russian, pt Portuguese');
+  LangPage.Add('Languages:', False);
+  LangPage.Values[0] := 'en,tr,es';
+end;
+
+{ Returns the codes as "en,tr,es", or '' when the entry is not 1 to 3 known codes. }
+function CleanLangs(Raw: String): String;
+var
+  Rest, Code: String;
+  P, Count: Integer;
+begin
+  Result := '';
+  Count := 0;
+  Rest := Lowercase(Raw) + ',';
+  StringChangeEx(Rest, ' ', '', True);
+  while Rest <> '' do
+  begin
+    P := Pos(',', Rest);
+    Code := Copy(Rest, 1, P - 1);
+    Delete(Rest, 1, P);
+    if Code = '' then
+      continue;
+    if Pos(',' + Code + ',', KnownLangs) = 0 then
+    begin
+      Result := '';
+      exit;
+    end;
+    if Pos(',' + Code + ',', ',' + Result + ',') = 0 then
+    begin
+      if Result <> '' then
+        Result := Result + ',';
+      Result := Result + Code;
+      Count := Count + 1;
+    end;
+  end;
+  if Count > 3 then
+    Result := '';
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = LangPage.ID) and (CleanLangs(LangPage.Values[0]) = '') then
+  begin
+    MsgBox('Please enter 1 to 3 of the language codes listed, for example: en,tr,es', mbError, MB_OK);
+    Result := False;
+  end;
+end;
+
+function GetSubtitleLangs(Param: String): String;
+begin
+  Result := CleanLangs(LangPage.Values[0]);
+  if Result = '' then
+    Result := 'en,tr,es';
+end;

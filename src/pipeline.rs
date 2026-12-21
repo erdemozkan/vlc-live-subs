@@ -60,7 +60,7 @@ impl PipelineConfig {
             vec![SubtitleTrackConfig {
                 target_lang: None,
                 iso639_2: "und".to_string(),
-                name: "Live AI (Original)".to_string(),
+                name: "Live AI (Original - as spoken)".to_string(),
             }]
         } else {
             self.subtitle_tracks.clone()
@@ -107,15 +107,28 @@ impl Drop for AbortOnDrop {
 /// is given up. Slow HLS servers can take a while to answer, so this is generous.
 const AUDIO_TEE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// ffmpeg's `-protocol_whitelist` for one input: network streams may only use HTTP(S) and
-/// what it is built on; local files only the file protocol. This keeps a playlist from pulling
-/// in `file:`, `concat:`, `subfile:`, `tcp:` listeners or other protocols.
-fn input_protocol_whitelist(url: &str) -> &'static str {
+/// ffmpeg's `-protocol_whitelist` for web streams and local files: everything a normal stream
+/// or playlist (HLS, DASH, encrypted segments, local playlists pointing at the web) needs, but
+/// never `concat:`, `subfile:` or `pipe:`, which a playlist could otherwise use to read other
+/// files. Other stream types (RTSP, RTMP, SRT, UDP, ...) keep ffmpeg's own defaults, as before.
+fn input_protocol_whitelist(url: &str) -> Option<&'static str> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        "http,https,tcp,tls,crypto,httpproxy"
+        // Web streams: never `file`, so a remote playlist cannot point at files on this machine.
+        Some("crypto,data,http,https,tcp,tls,httpproxy")
+    } else if !lower.contains("://") {
+        // Local files and local playlists (which may name web segments).
+        Some("file,crypto,data,http,https,tcp,tls,httpproxy")
     } else {
-        "file,crypto"
+        None
+    }
+}
+
+/// `-protocol_whitelist <list>` before an input, when that input gets one.
+fn whitelist_args(url: &str) -> Vec<&'static str> {
+    match input_protocol_whitelist(url) {
+        Some(list) => vec!["-protocol_whitelist", list],
+        None => Vec::new(),
     }
 }
 
@@ -139,121 +152,158 @@ fn spawn_stderr_logger(stderr: Option<tokio::process::ChildStderr>) {
     }
 }
 
-/// Work handed from the audio reader to the ASR task. The reader never waits for Whisper, so a
-/// slow transcription can no longer stall ffmpeg (and with it the video).
-enum AsrItem {
-    Segment { samples: Vec<f32>, start_ms: u64, duration_ms: u64 },
-    Clock { audio_ms: u64, in_speech: bool },
+/// Audio queued behind speech recognition beyond which the reader skips ahead: queued audio is
+/// replaced by silence (keeping every timestamp exact) until the backlog is small again. The
+/// picture never waits; at worst a stretch of subtitles is missing.
+const AUDIO_SKIP_BACKLOG_MS: u64 = 20_000;
+/// Backlog at which skipping stops and recognition resumes on real audio.
+const AUDIO_RESUME_BACKLOG_MS: u64 = 3_000;
+/// 16 kHz mono f32 audio.
+const AUDIO_BYTES_PER_MS: u64 = 16 * 4;
+
+/// ffmpeg's PCM audio, read continuously by its own task into a queue so ffmpeg is never held
+/// back by speech recognition. `read` hands the queued audio out like the socket would.
+struct AudioFeed {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    queued_bytes: Arc<std::sync::atomic::AtomicU64>,
+    current: Vec<u8>,
+    pos: usize,
+    skipping: bool,
+    _reader: Option<AbortOnDrop>,
+    /// Video files only: the file's own audio, read straight from a separate ffmpeg that decodes
+    /// at full speed, and the media time the video has reached.
+    file: Option<(tokio::net::TcpStream, Arc<std::sync::atomic::AtomicU64>)>,
+    /// Bytes handed out so far (file mode): the audio position on the file's timeline.
+    delivered: u64,
 }
 
-#[derive(Default)]
-struct AsrQueueState {
-    items: VecDeque<AsrItem>,
-    pending_audio_ms: u64,
-    closed: bool,
-    finished: bool,
-    dropped_ms: u64,
+/// Video files: a subtitle is shown only if it is ready before the picture is this far into it.
+const FILE_SYNC_SLACK_MS: u64 = 300;
+
+/// Video files: the picture has already reached this sentence, so showing it now would be late.
+fn file_sentence_passed(sentence: &CompletedSentence, playback_ms: &std::sync::atomic::AtomicU64) -> bool {
+    sentence.start_ms + FILE_SYNC_SLACK_MS <= playback_ms.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// A queue between the reader and the ASR task that holds at most `max_pending_ms` of speech.
-/// When transcription falls behind, the oldest speech is skipped instead of growing without end.
-struct AsrQueue {
-    state: std::sync::Mutex<AsrQueueState>,
-    notify: tokio::sync::Notify,
-    max_pending_ms: u64,
-}
+/// Video files: speech recognition must stay at least this far ahead of the picture, or the
+/// subtitles being worked on would arrive late...
+const FILE_MIN_LEAD_MS: u64 = 3_000;
+/// ...and when it falls behind, it jumps to this far ahead of the picture and carries on from
+/// there, so subtitles return already in sync instead of trailing the speaker.
+const FILE_JUMP_LEAD_MS: u64 = 6_000;
+/// ...but no further ahead than this: Whisper and the translator share the GPU, and a Whisper
+/// racing through the whole file would starve the translation of the very sentences due next.
+const FILE_MAX_LEAD_MS: u64 = 20_000;
 
-impl AsrQueue {
-    fn new(delay_ms: u64) -> Arc<Self> {
-        Arc::new(Self {
-            state: std::sync::Mutex::new(AsrQueueState::default()),
-            notify: tokio::sync::Notify::new(),
-            max_pending_ms: delay_ms.saturating_mul(2).max(20_000),
-        })
-    }
-
-    fn push(&self, item: AsrItem) {
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match item {
-                AsrItem::Clock { .. } => {
-                    // Only the newest clock reading matters.
-                    if matches!(st.items.back(), Some(AsrItem::Clock { .. })) {
-                        st.items.pop_back();
-                    }
-                    st.items.push_back(item);
-                }
-                AsrItem::Segment { duration_ms, .. } => {
-                    st.pending_audio_ms += duration_ms;
-                    st.items.push_back(item);
-                    while st.pending_audio_ms > self.max_pending_ms {
-                        let Some(pos) = st.items.iter().position(|i| matches!(i, AsrItem::Segment { .. })) else {
+impl AudioFeed {
+    fn spawn(mut socket: tokio::net::TcpStream) -> Self {
+        use std::sync::atomic::Ordering;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let queued_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let queued = Arc::clone(&queued_bytes);
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        queued.fetch_add(n as u64, Ordering::Relaxed);
+                        if tx.send(buf[..n].to_vec()).is_err() {
                             break;
-                        };
-                        if let Some(AsrItem::Segment { duration_ms, .. }) = st.items.remove(pos) {
-                            st.pending_audio_ms = st.pending_audio_ms.saturating_sub(duration_ms);
-                            st.dropped_ms += duration_ms;
                         }
                     }
                 }
             }
+        });
+        Self {
+            rx,
+            queued_bytes,
+            current: Vec::new(),
+            pos: 0,
+            skipping: false,
+            _reader: Some(AbortOnDrop(reader)),
+            file: None,
+            delivered: 0,
         }
-        self.notify.notify_one();
     }
 
-    /// The reader is done: let the ASR task finish what is queued, then stop.
-    fn finish(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.finished = true;
-        st.closed = true;
-        drop(st);
-        self.notify.notify_one();
-    }
-
-    /// The reader went away without finishing (the stream was stopped): drop queued work.
-    fn abandon(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.finished {
-            st.items.clear();
-            st.pending_audio_ms = 0;
+    /// Video files: the audio comes from its own ffmpeg decoding the file faster than real time,
+    /// so it is read on demand (ffmpeg simply waits) and kept a few seconds ahead of `playback_ms`.
+    fn for_file(socket: tokio::net::TcpStream, playback_ms: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            rx,
+            queued_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            current: Vec::new(),
+            pos: 0,
+            skipping: false,
+            _reader: None,
+            file: Some((socket, playback_ms)),
+            delivered: 0,
         }
-        st.closed = true;
-        drop(st);
-        self.notify.notify_one();
     }
 
-    async fn pop(&self) -> Option<AsrItem> {
-        loop {
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.dropped_ms > 0 {
-                    tracing::warn!(
-                        skipped_ms = st.dropped_ms,
-                        "speech recognition is falling behind; skipped the oldest audio to stay in sync"
-                    );
-                    st.dropped_ms = 0;
-                }
-                if let Some(item) = st.items.pop_front() {
-                    if let AsrItem::Segment { duration_ms, .. } = &item {
-                        st.pending_audio_ms = st.pending_audio_ms.saturating_sub(*duration_ms);
+    async fn read_file(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        let Some((socket, playback)) = self.file.as_mut() else {
+            return Ok(0);
+        };
+        // Far enough ahead of the picture: wait (ffmpeg simply pauses) and leave the GPU to the
+        // translator.
+        while self.delivered / AUDIO_BYTES_PER_MS > playback.load(Ordering::Relaxed) + FILE_MAX_LEAD_MS {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let n = socket.read(out).await?;
+        let audio_ms = self.delivered / AUDIO_BYTES_PER_MS;
+        let playback_ms = playback.load(Ordering::Relaxed);
+        self.delivered += n as u64;
+        if !self.skipping && playback_ms > 0 && audio_ms < playback_ms + FILE_MIN_LEAD_MS {
+            self.skipping = true;
+            tracing::info!(audio_ms, playback_ms, "speech recognition behind the video; jumping ahead to stay in sync");
+        } else if self.skipping && audio_ms >= playback_ms + FILE_JUMP_LEAD_MS {
+            self.skipping = false;
+            tracing::info!(audio_ms, playback_ms, "speech recognition ahead of the video again; subtitles in sync");
+        }
+        if self.skipping {
+            out[..n].fill(0);
+        }
+        Ok(n)
+    }
+
+    /// Like `TcpStream::read`: fills `out` with up to `out.len()` bytes, `Ok(0)` at the end.
+    async fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if self.file.is_some() {
+            return self.read_file(out).await;
+        }
+        if self.pos >= self.current.len() {
+            match self.rx.recv().await {
+                Some(block) => {
+                    self.queued_bytes.fetch_sub(block.len() as u64, Ordering::Relaxed);
+                    let backlog_ms = self.queued_bytes.load(Ordering::Relaxed) / AUDIO_BYTES_PER_MS;
+                    if !self.skipping && backlog_ms > AUDIO_SKIP_BACKLOG_MS {
+                        self.skipping = true;
+                        tracing::warn!(
+                            backlog_ms,
+                            "speech recognition is too far behind; skipping ahead (subtitles will have a gap, video keeps playing)"
+                        );
+                    } else if self.skipping && backlog_ms <= AUDIO_RESUME_BACKLOG_MS {
+                        self.skipping = false;
+                        tracing::info!(backlog_ms, "speech recognition caught up; subtitles resume");
                     }
-                    return Some(item);
+                    self.current = block;
+                    if self.skipping {
+                        self.current.fill(0);
+                    }
+                    self.pos = 0;
                 }
-                if st.closed {
-                    return None;
-                }
+                None => return Ok(0),
             }
-            self.notify.notified().await;
         }
-    }
-}
-
-/// Closes the queue when the reader stops for any reason, including being aborted.
-struct AsrQueueCloser(Arc<AsrQueue>);
-
-impl Drop for AsrQueueCloser {
-    fn drop(&mut self) {
-        self.0.abandon();
+        let n = out.len().min(self.current.len() - self.pos);
+        out[..n].copy_from_slice(&self.current[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
     }
 }
 
@@ -283,7 +333,7 @@ pub async fn start_mkv_proxy(
             if *realtime {
                 cmd.arg("-re");
             }
-            cmd.args(["-protocol_whitelist", input_protocol_whitelist(url)])
+            cmd.args(whitelist_args(url))
                 .arg("-i")
                 .arg(url)
                 // Output 1: untouched video + audio stream copy into live Matroska on stdout
@@ -375,6 +425,7 @@ pub async fn start_mkv_proxy(
             ai_init,
             audio_cues,
             false,
+            None,
         )
         .await
         {
@@ -402,7 +453,9 @@ async fn run_audio_worker(
     ai_init: PipelineAiInit,
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     slice_for_fast_switch: bool,
+    file_playback: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<()> {
+    let file_mode = file_playback.is_some();
     let (mut socket, _) = tokio::time::timeout(AUDIO_TEE_ACCEPT_TIMEOUT, listener.accept())
         .await
         .context("ffmpeg never connected to the audio tee")??;
@@ -453,7 +506,8 @@ async fn run_audio_worker(
                             Err(_) => return Ok(()),
                         }
                     }
-                    read_res = socket.read(&mut drain_buf) => {
+                    // A video file's audio waits for us instead (its own ffmpeg just pauses).
+                    read_res = socket.read(&mut drain_buf), if !file_mode => {
                         let n = read_res?;
                         if n == 0 {
                             return Ok(());
@@ -475,15 +529,38 @@ async fn run_audio_worker(
     let track_targets: Vec<Option<String>> = tracks.iter().map(|t| t.target_lang.clone()).collect();
     let track_names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
     let mut accumulator = SentenceAccumulator::for_delay_ms(config.delay_ms);
+    let mut lang_lock = LanguageLock::default();
 
     // Run translation in a dedicated concurrent task so Whisper transcription and
     // translation (Tier A NLLB or Tier B Context-Aware LLM) overlap cleanly in parallel.
     let (sent_tx, mut sent_rx) = mpsc::channel::<CompletedSentence>(32);
     let translator_task = tokio::spawn({
         let cue_queue = Arc::clone(&cue_queue);
+        let file_playback = file_playback.clone();
         async move {
             let mut recent_context: VecDeque<String> = VecDeque::with_capacity(3);
+            // Video files: how long a translation takes lately, so the translator only starts on
+            // sentences it can finish before the picture reaches them. When it cannot keep up with
+            // every sentence it skips ahead to one it can, instead of finishing each one too late.
+            let mut translate_ms_avg: u64 = 2_500;
+            let mut skipped_behind: u32 = 0;
             while let Some(sentence) = sent_rx.recv().await {
+                if let Some(pb) = &file_playback {
+                    let playback = pb.load(std::sync::atomic::Ordering::Relaxed);
+                    if sentence.start_ms < playback + translate_ms_avg + FILE_SYNC_SLACK_MS {
+                        skipped_behind += 1;
+                        continue;
+                    }
+                    if skipped_behind > 0 {
+                        tracing::info!(
+                            skipped = skipped_behind,
+                            translate_ms = translate_ms_avg,
+                            "video file: translation skipped ahead to stay in sync"
+                        );
+                        skipped_behind = 0;
+                    }
+                }
+                let started = std::time::Instant::now();
                 let ctx_slice: Vec<String> = recent_context.iter().cloned().collect();
                 let src_for_ctx = sentence.text.clone();
                 translate_and_enqueue_sentence(
@@ -493,8 +570,11 @@ async fn run_audio_worker(
                     &cue_queue,
                     sentence,
                     slice_for_fast_switch,
+                    file_playback.as_ref(),
                 )
                 .await;
+                let took = started.elapsed().as_millis() as u64;
+                translate_ms_avg = (translate_ms_avg * 7 + took * 3) / 10;
                 if recent_context.len() >= 2 {
                     recent_context.pop_front();
                 }
@@ -502,6 +582,13 @@ async fn run_audio_worker(
             }
         }
     });
+
+    // Read ffmpeg's audio continuously from here on, so a slow Whisper never stops ffmpeg (which
+    // would freeze the video as well). Speech recognition works through the queued audio instead.
+    let mut socket = match file_playback {
+        Some(pb) => AudioFeed::for_file(socket, pb),
+        None => AudioFeed::spawn(socket),
+    };
 
     // If a Silero VAD model is configured, segment on natural pauses & inter-word dips.
     let mut vad = match &config.vad_model_path {
@@ -526,45 +613,6 @@ async fn run_audio_worker(
         }
         None => None,
     };
-
-    // Whisper runs in its own task fed by a bounded queue; this task only reads PCM and runs
-    // the (fast) VAD, so ffmpeg's audio tee is always drained and the video never stalls.
-    let queue = AsrQueue::new(config.delay_ms);
-    let closer = AsrQueueCloser(Arc::clone(&queue));
-    let asr_task = tokio::spawn({
-        let queue = Arc::clone(&queue);
-        let config = config.clone();
-        async move {
-            while let Some(item) = queue.pop().await {
-                match item {
-                    AsrItem::Segment { samples, start_ms, duration_ms } => {
-                        let sentences = transcribe_into_accumulator(
-                            &transcriber,
-                            &config,
-                            &mut accumulator,
-                            &samples,
-                            start_ms,
-                            duration_ms,
-                        )
-                        .await;
-                        for sentence in sentences {
-                            let _ = sent_tx.send(sentence).await;
-                        }
-                    }
-                    AsrItem::Clock { audio_ms, in_speech } => {
-                        // Flush a pending unpunctuated sentence after real silence or its deadline.
-                        if let Some(sentence) = accumulator.poll_audio_clock(audio_ms, in_speech) {
-                            let _ = sent_tx.send(sentence).await;
-                        }
-                    }
-                }
-            }
-            if let Some(sentence) = accumulator.flush() {
-                let _ = sent_tx.send(sentence).await;
-            }
-            // `sent_tx` drops here, which lets the translator task finish.
-        }
-    });
 
     if let Some(ref mut segmenter) = vad {
         let bytes_per_step = STEP_SAMPLES * 4;
@@ -594,16 +642,27 @@ async fn run_audio_worker(
             }
 
             for seg in segmenter.push_samples(&samples) {
-                queue.push(AsrItem::Segment {
-                    samples: seg.samples,
-                    start_ms: seg.start_ms,
-                    duration_ms: seg.duration_ms,
-                });
+                let sentences = transcribe_into_accumulator(
+                    &transcriber,
+                    &config,
+                    &mut accumulator,
+                    &mut lang_lock,
+                    &seg.samples,
+                    seg.start_ms,
+                    seg.duration_ms,
+                )
+                .await;
+                for sentence in sentences {
+                    let _ = sent_tx.send(sentence).await;
+                }
             }
-            queue.push(AsrItem::Clock {
-                audio_ms: current_audio_ms,
-                in_speech: segmenter.is_in_speech(),
-            });
+
+            // Flush any pending unpunctuated sentence after genuine silence or budget deadline.
+            if let Some(sentence) =
+                accumulator.poll_audio_clock(current_audio_ms, segmenter.is_in_speech())
+            {
+                let _ = sent_tx.send(sentence).await;
+            }
 
             if filled < bytes_per_step {
                 break;
@@ -611,82 +670,174 @@ async fn run_audio_worker(
         }
 
         if let Some(seg) = segmenter.flush() {
-            queue.push(AsrItem::Segment {
-                samples: seg.samples,
-                start_ms: seg.start_ms,
-                duration_ms: seg.duration_ms,
-            });
+            let sentences = transcribe_into_accumulator(
+                &transcriber,
+                &config,
+                &mut accumulator,
+                &mut lang_lock,
+                &seg.samples,
+                seg.start_ms,
+                seg.duration_ms,
+            )
+            .await;
+            for sentence in sentences {
+                let _ = sent_tx.send(sentence).await;
+            }
         }
-    } else {
-        // Fallback fixed-chunk mode (used by `--demo` or `--no-vad`).
-        let chunk_ms = config.audio_chunk_ms.max(500);
-        let samples_per_chunk = (16_000 * chunk_ms / 1000) as usize;
-        let bytes_per_chunk = samples_per_chunk * 4; // f32le = 4 bytes/sample
-        let mut raw_buf = vec![0u8; bytes_per_chunk];
-        let mut total_samples_read: u64 = initial_samples_drained;
+        if let Some(sentence) = accumulator.flush() {
+            let _ = sent_tx.send(sentence).await;
+        }
+        drop(sent_tx);
+        let _ = translator_task.await;
+        return Ok(());
+    }
 
-        loop {
-            let mut filled = 0usize;
-            while filled < bytes_per_chunk {
-                let n = socket.read(&mut raw_buf[filled..]).await?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            if filled < 4 {
+    // Fallback fixed-chunk mode (used by `--demo` or `--no-vad`).
+    let chunk_ms = config.audio_chunk_ms.max(500);
+    let samples_per_chunk = (16_000 * chunk_ms / 1000) as usize;
+    let bytes_per_chunk = samples_per_chunk * 4; // f32le = 4 bytes/sample
+    let mut raw_buf = vec![0u8; bytes_per_chunk];
+    let mut total_samples_read: u64 = initial_samples_drained;
+
+    loop {
+        let mut filled = 0usize;
+        while filled < bytes_per_chunk {
+            let n = socket.read(&mut raw_buf[filled..]).await?;
+            if n == 0 {
                 break;
             }
+            filled += n;
+        }
+        if filled < 4 {
+            break;
+        }
 
-            let sample_count = filled / 4;
-            let mut samples = Vec::with_capacity(sample_count);
-            for chunk in raw_buf[..sample_count * 4].chunks_exact(4) {
-                samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
+        let sample_count = filled / 4;
+        let mut samples = Vec::with_capacity(sample_count);
+        for chunk in raw_buf[..sample_count * 4].chunks_exact(4) {
+            samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
 
-            let chunk_start_ms = total_samples_read * 1000 / 16_000;
-            let actual_dur_ms = (sample_count as u64 * 1000 / 16_000).max(1);
-            total_samples_read += sample_count as u64;
+        let chunk_start_ms = total_samples_read * 1000 / 16_000;
+        let actual_dur_ms = (sample_count as u64 * 1000 / 16_000).max(1);
+        total_samples_read += sample_count as u64;
 
-            queue.push(AsrItem::Segment {
-                samples,
-                start_ms: chunk_start_ms,
-                duration_ms: actual_dur_ms,
-            });
+        let sentences = transcribe_into_accumulator(
+            &transcriber,
+            &config,
+            &mut accumulator,
+            &mut lang_lock,
+            &samples,
+            chunk_start_ms,
+            actual_dur_ms,
+        )
+        .await;
+        for sentence in sentences {
+            let _ = sent_tx.send(sentence).await;
+        }
 
-            if filled < bytes_per_chunk {
-                break;
-            }
+        if filled < bytes_per_chunk {
+            break;
         }
     }
 
-    queue.finish();
-    drop(closer);
-    let _ = asr_task.await;
+    if let Some(sentence) = accumulator.flush() {
+        let _ = sent_tx.send(sentence).await;
+    }
+    drop(sent_tx);
     let _ = translator_task.await;
+
     Ok(())
+}
+
+/// Auto-detect, made steady: Whisper guesses the language of every chunk, and on short phrases,
+/// names or music it often guesses wrong (Catalan for Spanish, Swahili or Tagalog for English).
+/// Once 3 chunks in a row agree, the stream is locked to that language, which also saves Whisper
+/// the detection work. Every 8th chunk is still detected afresh, and 2 such checks in a row that
+/// disagree unlock it again, so a stream that changes language follows within a few sentences.
+#[derive(Default)]
+struct LanguageLock {
+    locked: Option<String>,
+    candidate: Option<(String, u32)>,
+    chunks_since_check: u32,
+    disagreeing_checks: u32,
+}
+
+impl LanguageLock {
+    const AGREE_TO_LOCK: u32 = 3;
+    const CHECK_EVERY: u32 = 6;
+    /// Chunks shorter than this (a name, "yes", a jingle) do not vote: Whisper's guess on them
+    /// is unreliable.
+    const MIN_VOTE_MS: u64 = 1_500;
+    const DISAGREE_TO_UNLOCK: u32 = 2;
+
+    /// The language to pin Whisper to for the next chunk, or `None` to let it detect.
+    fn language_for_next_chunk(&mut self) -> Option<String> {
+        let locked = self.locked.clone()?;
+        self.chunks_since_check += 1;
+        if self.chunks_since_check >= Self::CHECK_EVERY {
+            self.chunks_since_check = 0;
+            return None;
+        }
+        Some(locked)
+    }
+
+    /// Record what Whisper reported for a chunk with speech. `was_pinned`: it was told the language.
+    fn observe(&mut self, detected: &str, was_pinned: bool, speech_ms: u64) {
+        if was_pinned || detected.is_empty() || speech_ms < Self::MIN_VOTE_MS {
+            return;
+        }
+        if let Some(locked) = &self.locked {
+            if detected == locked {
+                self.disagreeing_checks = 0;
+            } else {
+                self.disagreeing_checks += 1;
+                if self.disagreeing_checks >= Self::DISAGREE_TO_UNLOCK {
+                    tracing::info!(from = %locked, heard = detected, "spoken language changed; detecting again");
+                    *self = Self::default();
+                    self.candidate = Some((detected.to_string(), 1));
+                }
+            }
+            return;
+        }
+        let count = match &self.candidate {
+            Some((lang, n)) if lang == detected => n + 1,
+            _ => 1,
+        };
+        self.candidate = Some((detected.to_string(), count));
+        if count >= Self::AGREE_TO_LOCK {
+            tracing::info!(language = detected, "spoken language locked");
+            self.locked = Some(detected.to_string());
+        }
+    }
 }
 
 async fn transcribe_into_accumulator(
     transcriber: &Arc<dyn Transcriber>,
     config: &PipelineConfig,
     accumulator: &mut SentenceAccumulator,
+    lang_lock: &mut LanguageLock,
     samples: &[f32],
     start_ms: u64,
     duration_ms: u64,
 ) -> Vec<CompletedSentence> {
     let prompt = accumulator.whisper_prompt();
+    let chosen = config
+        .src_lang
+        .as_deref()
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"));
+    let pinned = match chosen {
+        Some(lang) => Some(lang.to_string()),
+        None => lang_lock.language_for_next_chunk(),
+    };
     match transcriber
-        .transcribe_chunk(
-            samples,
-            start_ms,
-            duration_ms,
-            config.src_lang.as_deref(),
-            prompt.as_deref(),
-        )
+        .transcribe_chunk(samples, start_ms, duration_ms, pinned.as_deref(), prompt.as_deref())
         .await
     {
         Ok(out) if !out.cues.is_empty() => {
+            if chosen.is_none() {
+                lang_lock.observe(&out.detected_lang, pinned.is_some(), duration_ms);
+            }
             let mut ready = Vec::new();
             for cue in out.cues {
                 let cue_end = cue.start_ms.saturating_add(cue.duration_ms);
@@ -714,6 +865,7 @@ async fn translate_and_enqueue_sentence(
     cue_queue: &Arc<Mutex<VecDeque<MultiTrackCue>>>,
     sentence: CompletedSentence,
     slice_for_fast_switch: bool,
+    file_playback: Option<&Arc<std::sync::atomic::AtomicU64>>,
 ) {
     let needs_translation = track_targets.iter().any(|t| t.is_some());
     let backend = translator.map(|t| t.backend_name()).unwrap_or("none");
@@ -758,6 +910,14 @@ async fn translate_and_enqueue_sentence(
 
     let distributed = distribute_sentence_cues(sentence.start_ms, sentence.end_ms, texts);
 
+    // Video files show subtitles only in sync: if the picture passed this sentence while it was
+    // being translated, drop it rather than show it late.
+    if let Some(pb) = file_playback {
+        if file_sentence_passed(&sentence, pb) {
+            tracing::debug!(start_ms = sentence.start_ms, "dropped a subtitle the video file already passed");
+            return;
+        }
+    }
     let mut q = cue_queue.lock().await;
     for (cue_start, cue_dur, cue_texts) in distributed {
         if slice_for_fast_switch && cue_dur > 850 {
@@ -962,9 +1122,6 @@ async fn run_mkv_delay_loop(
     Ok(())
 }
 
-/// A late subtitle is still shown if at least this much of it is left.
-const LATE_CUE_MIN_MS: u64 = 300;
-
 async fn take_multi_cues_before(
     cue_queue: &Arc<Mutex<VecDeque<MultiTrackCue>>>,
     base_ts_ms: u64,
@@ -977,20 +1134,7 @@ async fn take_multi_cues_before(
         let abs_start = base_ts_ms.saturating_add(front.start_ms);
         if abs_start < next_cluster_ts_ms {
             let mut cue = q.pop_front().unwrap();
-            if abs_start < cluster_ts_ms {
-                // Speech recognition finished after this moment had already gone out. Show only
-                // the part still ahead, so late lines never push later ones out of sync.
-                let abs_end = abs_start.saturating_add(cue.duration_ms);
-                let remaining = abs_end.saturating_sub(cluster_ts_ms);
-                if remaining < LATE_CUE_MIN_MS {
-                    tracing::debug!(late_ms = cluster_ts_ms - abs_start, "dropped a subtitle that arrived too late");
-                    continue;
-                }
-                cue.start_ms = cluster_ts_ms;
-                cue.duration_ms = remaining;
-            } else {
-                cue.start_ms = abs_start;
-            }
+            cue.start_ms = abs_start.max(cluster_ts_ms);
             matched.push(cue);
         } else {
             break;
@@ -1033,6 +1177,14 @@ pub async fn start_fmp4_proxy(
         .context("failed to bind local audio tee TCP port")?;
     let audio_addr = audio_listener.local_addr()?;
 
+    // A local video file: its audio is decoded by a second ffmpeg at full speed, so speech
+    // recognition runs ahead of the picture and subtitles appear exactly in sync.
+    let file_audio_source = match &source {
+        SourceSpec::Url { url, realtime: true } if !url.contains("://") => Some(url.clone()),
+        _ => None,
+    };
+    let playback_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
     let mut cmd = Command::new(&config.ffmpeg_bin);
     cmd.arg("-hide_banner")
         .arg("-loglevel")
@@ -1065,7 +1217,7 @@ pub async fn start_fmp4_proxy(
                     "1000000",
                 ]);
             }
-            cmd.args(["-protocol_whitelist", input_protocol_whitelist(&resolved.video_url)])
+            cmd.args(whitelist_args(&resolved.video_url))
                 .arg("-i")
                 .arg(&resolved.video_url);
 
@@ -1080,7 +1232,7 @@ pub async fn start_fmp4_proxy(
                         "1000000",
                     ]);
                 }
-                cmd.args(["-protocol_whitelist", input_protocol_whitelist(audio_url)])
+                cmd.args(whitelist_args(audio_url))
                     .arg("-i")
                     .arg(audio_url);
                 // Output 1: video from input 0 + demuxed audio from input 1
@@ -1136,9 +1288,12 @@ pub async fn start_fmp4_proxy(
                     "mp4",
                     "pipe:1",
                 ]);
-                // Output 2: 16 kHz mono f32le PCM audio tee into our Rust transcriber
-                cmd.args(["-vn", "-sn", "-ac", "1", "-ar", "16000", "-f", "f32le"])
-                    .arg(format!("tcp://{audio_addr}"));
+                // Output 2: 16 kHz mono f32le PCM audio tee into our Rust transcriber (a video
+                // file's audio comes from its own faster-than-real-time ffmpeg instead).
+                if file_audio_source.is_none() {
+                    cmd.args(["-vn", "-sn", "-ac", "1", "-ar", "16000", "-f", "f32le"])
+                        .arg(format!("tcp://{audio_addr}"));
+                }
             }
         }
         SourceSpec::TestPattern { duration_secs } => {
@@ -1194,11 +1349,36 @@ pub async fn start_fmp4_proxy(
 
     spawn_stderr_logger(stderr);
 
+    let file_audio_child = match &file_audio_source {
+        Some(url) => {
+            let mut audio_cmd = Command::new(&config.ffmpeg_bin);
+            audio_cmd
+                .args(["-hide_banner", "-loglevel", "warning", "-nostdin"])
+                .args(whitelist_args(url))
+                .arg("-i")
+                .arg(url)
+                .args(["-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-f", "f32le"])
+                .arg(format!("tcp://{audio_addr}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            let mut audio_child = audio_cmd
+                .spawn()
+                .with_context(|| format!("failed to spawn `{}` for the file's audio", config.ffmpeg_bin))?;
+            spawn_stderr_logger(audio_child.stderr.take());
+            tracing::info!("video file: decoding its audio ahead of playback for in-sync subtitles");
+            Some(audio_child)
+        }
+        None => None,
+    };
+
     let cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>> = Arc::new(Mutex::new(VecDeque::new()));
     let (tx, rx) = mpsc::channel::<Result<Bytes>>(32);
 
     let audio_cues = Arc::clone(&cue_queue);
     let audio_cfg = config.clone();
+    let file_playback = file_audio_source.as_ref().map(|_| Arc::clone(&playback_ms));
     let audio_task = AbortOnDrop(tokio::spawn(async move {
         if let Err(err) = run_audio_worker(
             audio_listener,
@@ -1206,6 +1386,7 @@ pub async fn start_fmp4_proxy(
             ai_init,
             audio_cues,
             true,
+            file_playback,
         )
         .await
         {
@@ -1214,12 +1395,14 @@ pub async fn start_fmp4_proxy(
     }));
 
     tokio::spawn(async move {
-        let res = run_fmp4_delay_loop(stdout, &config, cue_queue, &tx, audio_task).await;
+        let res =
+            run_fmp4_delay_loop(stdout, &config, cue_queue, &tx, audio_task, playback_ms).await;
         if let Err(err) = res {
             tracing::warn!("fMP4 pipeline ended with error: {err:#}");
             let _ = tx.send(Err(err)).await;
         }
         drop(child);
+        drop(file_audio_child);
     });
 
     Ok(rx)
@@ -1231,6 +1414,7 @@ async fn run_fmp4_delay_loop(
     cue_queue: Arc<Mutex<VecDeque<MultiTrackCue>>>,
     tx: &mpsc::Sender<Result<Bytes>>,
     mut audio_task: AbortOnDrop,
+    playback_ms: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     let tracks = config.effective_tracks();
     let track_names: Vec<String> = tracks.iter().map(|t| t.name.clone()).collect();
@@ -1379,6 +1563,11 @@ async fn run_fmp4_delay_loop(
             }
 
             let oldest = delay_queue.pop_front().unwrap();
+            // The media time the picture has reached (video files keep recognition ahead of it).
+            playback_ms.store(
+                oldest.ts_ms.saturating_sub(base),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let next_ts = delay_queue.front().unwrap().ts_ms;
             if !emit_fmp4_fragment_with_cues(
                 oldest,
@@ -1720,52 +1909,91 @@ async fn emit_fmp4_fragment_with_cues(
 mod hardening_tests {
     use super::*;
 
-    fn cue(start_ms: u64, duration_ms: u64) -> MultiTrackCue {
-        MultiTrackCue { start_ms, duration_ms, texts: vec!["x".into()], clear_after: true }
-    }
-
     #[tokio::test]
-    async fn late_cues_are_trimmed_or_dropped_not_shifted() {
-        let q = Arc::new(Mutex::new(VecDeque::from(vec![
-            cue(0, 1_000),     // ended before the cluster: dropped
-            cue(1_500, 2_000), // 1 s late: keeps its last 1.5 s
-            cue(3_200, 500),   // on time
-        ])));
-        let got = take_multi_cues_before(&q, 0, 2_000, 4_000).await;
-        assert_eq!(got.len(), 2);
-        assert_eq!((got[0].start_ms, got[0].duration_ms), (2_000, 1_185)); // trimmed to 15 ms before the next cue
-        assert_eq!(got[1].start_ms, 3_200);
-    }
-
-    #[tokio::test]
-    async fn asr_queue_skips_oldest_speech_when_behind() {
-        let q = AsrQueue::new(5_000); // holds at most 20 s
-        for i in 0..30u64 {
-            q.push(AsrItem::Segment { samples: Vec::new(), start_ms: i * 1_000, duration_ms: 1_000 });
-            q.push(AsrItem::Clock { audio_ms: i * 1_000, in_speech: false });
-        }
-        q.finish();
-        let mut segments = Vec::new();
-        while let Some(item) = q.pop().await {
-            if let AsrItem::Segment { start_ms, .. } = item {
-                segments.push(start_ms);
+    async fn audio_feed_keeps_every_sample_and_skips_ahead_when_far_behind() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // ffmpeg's side: 30 s of non-silent audio written as fast as possible, then closed.
+        let total = (30_000 * AUDIO_BYTES_PER_MS) as usize;
+        let writer = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let one = 1.0f32.to_le_bytes();
+            let block: Vec<u8> = one.iter().copied().cycle().take(64 * 1024).collect();
+            let mut sent = 0;
+            while sent < total {
+                let n = (total - sent).min(block.len());
+                s.write_all(&block[..n]).await.unwrap();
+                sent += n;
             }
+        });
+        let (sock, _) = listener.accept().await.unwrap();
+        // The feed's reader drains ffmpeg at once; recognition reads nothing until all is queued.
+        let mut feed = AudioFeed::spawn(sock);
+        writer.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (mut got, mut zeros, mut real) = (0usize, 0usize, 0usize);
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let n = feed.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got += n;
+            zeros += buf[..n].iter().filter(|b| **b == 0).count();
+            real += buf[..n].iter().filter(|b| **b != 0).count();
         }
-        assert_eq!(segments.len(), 20);
-        assert_eq!(segments[0], 10_000);
-    }
-
-    #[tokio::test]
-    async fn abandoned_asr_queue_stops_the_worker() {
-        let q = AsrQueue::new(5_000);
-        q.push(AsrItem::Segment { samples: Vec::new(), start_ms: 0, duration_ms: 1_000 });
-        drop(AsrQueueCloser(Arc::clone(&q)));
-        assert!(q.pop().await.is_none());
+        assert_eq!(got, total, "the timeline keeps every sample");
+        assert!(zeros > 0, "a 30 s backlog is skipped as silence");
+        assert!(real > 0, "recognition resumes on real audio once caught up");
     }
 
     #[test]
-    fn inputs_get_a_narrow_protocol_whitelist() {
-        assert_eq!(input_protocol_whitelist("https://x/y.m3u8"), "http,https,tcp,tls,crypto,httpproxy");
-        assert_eq!(input_protocol_whitelist("/Users/me/a.mp4"), "file,crypto");
+    fn language_lock_settles_ignores_stray_guesses_and_follows_a_real_change() {
+        let mut lock = LanguageLock::default();
+        lock.observe("ca", false, 600);
+        lock.observe("ca", false, 600);
+        lock.observe("ca", false, 600);
+        assert_eq!(lock.locked, None, "short chunks do not vote");
+        for detected in ["en", "ca", "en", "en", "en"] {
+            assert_eq!(lock.language_for_next_chunk(), None, "detect until locked");
+            lock.observe(detected, false, 3_000);
+        }
+        assert_eq!(lock.locked.as_deref(), Some("en"), "3 agreeing chunks lock it");
+        let mut checks = 0;
+        for _ in 0..16 {
+            match lock.language_for_next_chunk() {
+                Some(l) => {
+                    assert_eq!(l, "en");
+                    lock.observe("en", true, 3_000);
+                }
+                None => {
+                    checks += 1;
+                    lock.observe(if checks == 1 { "sw" } else { "en" }, false, 3_000);
+                }
+            }
+        }
+        assert_eq!(checks, 2, "a fresh check every 6th chunk");
+        assert_eq!(lock.locked.as_deref(), Some("en"), "one stray check does not unlock");
+        for _ in 0..16 {
+            if lock.language_for_next_chunk().is_none() {
+                lock.observe("es", false, 3_000);
+            } else {
+                lock.observe("en", true, 3_000);
+            }
+        }
+        assert_ne!(lock.locked.as_deref(), Some("en"), "two disagreeing checks unlock it");
+    }
+
+    #[test]
+    fn inputs_get_a_protocol_whitelist_without_concat_or_pipes() {
+        for url in ["https://x/y.m3u8", "/Users/me/a.m3u8"] {
+            let wl = input_protocol_whitelist(url).expect("http and files get a whitelist");
+            assert!(wl.contains("https") && wl.contains("data"));
+            assert!(!wl.contains("concat") && !wl.contains("subfile") && !wl.contains("pipe"));
+        }
+        assert!(!input_protocol_whitelist("https://x/y.m3u8").unwrap().contains("file"));
+        assert!(input_protocol_whitelist("/Users/me/a.m3u8").unwrap().contains("file"));
+        assert!(input_protocol_whitelist("rtsp://cam.local/live").is_none());
     }
 }

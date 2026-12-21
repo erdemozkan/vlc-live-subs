@@ -1,6 +1,6 @@
 [package]
 name = "vlc-live-subs"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "Cross-platform VLC AI Live Subtitles extension & on-demand delay-proxy (Whisper + TranslateGemma-4B wgpu / NLLB-200)"
 

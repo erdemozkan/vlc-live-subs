@@ -68,13 +68,108 @@ impl Transcriber for DemoTranscriber {
     }
 }
 
+/// Whisper working states shared by the streams. Each stream's chunk takes a free state, so two
+/// streams are transcribed side by side (the model weights are shared, each state only holds its
+/// own buffers) instead of queueing for a single one. A new state is made when all are busy, up to
+/// `MAX_STATES`; past that a chunk waits for the next free one.
+pub struct StatePool {
+    ctx: Arc<WhisperContext>,
+    free: Mutex<Vec<WhisperState>>,
+    created: Mutex<usize>,
+    returned: std::sync::Condvar,
+    /// Set once making a state failed (GPU memory): from then on streams share the existing ones.
+    growth_failed: std::sync::atomic::AtomicBool,
+}
+
+const MAX_STATES: usize = 3;
+
+impl StatePool {
+    fn new(ctx: Arc<WhisperContext>, first: WhisperState) -> Self {
+        Self {
+            ctx,
+            free: Mutex::new(vec![first]),
+            created: Mutex::new(1),
+            returned: std::sync::Condvar::new(),
+            growth_failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A free state (blocking): reuse one, make one if allowed, or wait for one to come back.
+    fn take(&self) -> Result<PooledState<'_>> {
+        let poisoned = || anyhow::anyhow!("Whisper state pool poisoned");
+        let mut free = self.free.lock().map_err(|_| poisoned())?;
+        loop {
+            if let Some(state) = free.pop() {
+                return Ok(PooledState { pool: self, state: Some(state) });
+            }
+            let mut created = self.created.lock().map_err(|_| poisoned())?;
+            if *created < MAX_STATES && !self.growth_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                *created += 1;
+                drop(created);
+                drop(free);
+                return match self.ctx.create_state() {
+                    Ok(state) => {
+                        tracing::info!("added a Whisper working state for a parallel stream");
+                        Ok(PooledState { pool: self, state: Some(state) })
+                    }
+                    Err(err) => {
+                        if let Ok(mut c) = self.created.lock() {
+                            *c -= 1;
+                        }
+                        self.growth_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        // Out of GPU memory for another state: wait for an existing one.
+                        tracing::warn!("could not add a Whisper state, sharing one: {err}");
+                        let mut free = self.free.lock().map_err(|_| poisoned())?;
+                        loop {
+                            if let Some(state) = free.pop() {
+                                return Ok(PooledState { pool: self, state: Some(state) });
+                            }
+                            free = self.returned.wait(free).map_err(|_| poisoned())?;
+                        }
+                    }
+                };
+            }
+            drop(created);
+            free = self.returned.wait(free).map_err(|_| poisoned())?;
+        }
+    }
+}
+
+/// A borrowed Whisper state; goes back to the pool when dropped, even after an error.
+pub struct PooledState<'a> {
+    pool: &'a StatePool,
+    state: Option<WhisperState>,
+}
+
+impl std::ops::Deref for PooledState<'_> {
+    type Target = WhisperState;
+    fn deref(&self) -> &WhisperState {
+        self.state.as_ref().expect("state present until drop")
+    }
+}
+
+impl std::ops::DerefMut for PooledState<'_> {
+    fn deref_mut(&mut self) -> &mut WhisperState {
+        self.state.as_mut().expect("state present until drop")
+    }
+}
+
+impl Drop for PooledState<'_> {
+    fn drop(&mut self) {
+        if let (Some(state), Ok(mut free)) = (self.state.take(), self.pool.free.lock()) {
+            free.push(state);
+            self.pool.returned.notify_one();
+        }
+    }
+}
+
 /// In-process open-source Whisper transcriber powered by `whisper-rs` (`whisper.cpp`).
 /// Uses Metal automatically on Apple Silicon, Vulkan/CUDA when compiled with those features,
 /// and fast multi-threaded CPU SIMD as a universal fallback.
 pub struct WhisperRsTranscriber {
     // Keep `_ctx` alive alongside the reusable `WhisperState` so Metal/KV buffers stay warm.
     _ctx: Arc<WhisperContext>,
-    state: Arc<Mutex<WhisperState>>,
+    states: Arc<StatePool>,
     language: Option<String>,
     translate: bool,
     threads: i32,
@@ -91,6 +186,9 @@ impl WhisperRsTranscriber {
 
         let mut ctx_params = WhisperContextParameters::default();
         ctx_params.use_gpu(use_gpu);
+        // Flash attention: faster on the GPU with the same output. Left off on the CPU, where
+        // whisper.cpp gains little from it.
+        ctx_params.flash_attn(use_gpu);
 
         let path_str = model_path
             .to_str()
@@ -121,9 +219,10 @@ impl WhisperRsTranscriber {
             "loaded in-process Whisper model"
         );
 
+        let ctx = Arc::new(ctx);
         Ok(Self {
-            _ctx: Arc::new(ctx),
-            state: Arc::new(Mutex::new(state)),
+            _ctx: Arc::clone(&ctx),
+            states: Arc::new(StatePool::new(Arc::clone(&ctx), state)),
             language: lang,
             translate,
             threads,
@@ -141,7 +240,7 @@ impl Transcriber for WhisperRsTranscriber {
         initial_prompt: Option<&'a str>,
     ) -> BoxFuture<'a, Result<TranscribeOutput>> {
         let pcm = pcm_16k.to_vec();
-        let state = Arc::clone(&self.state);
+        let states = Arc::clone(&self.states);
         let language = src_lang
             .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
             .map(str::to_string)
@@ -164,9 +263,7 @@ impl Transcriber for WhisperRsTranscriber {
 
             tokio::task::spawn_blocking(move || {
                 let t0 = Instant::now();
-                let mut guard = state
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("WhisperState mutex poisoned"))?;
+                let mut guard = states.take()?;
 
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
                 params.set_n_threads(threads);

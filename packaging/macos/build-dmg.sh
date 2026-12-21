@@ -37,6 +37,35 @@ on run
         set extraArg to " --prefetch-translator translategemma-4b"
     end if
 
+    -- Preferred subtitle languages (up to 3), remembered by the VLC extension.
+    set knownLangs to {"en", "de", "it", "es", "fr", "tr", "ja", "ko", "zh", "ar", "ru", "pt"}
+    set langPrompt to "Which languages should subtitles be translated into? Pick up to 3, separated by commas." & return & return & "en English · de German · it Italian · es Spanish · fr French · tr Turkish · ja Japanese · ko Korean · zh Chinese · ar Arabic · ru Russian · pt Portuguese" & return & return & "One language keeps things fastest. You can change this any time in the VLC extension."
+    set langAnswer to "en,tr,es"
+    repeat
+        set langDialog to display dialog langPrompt default answer langAnswer buttons {"Cancel", "Continue"} default button "Continue" with title "Subtitle Languages"
+        set langAnswer to text returned of langDialog
+        set AppleScript's text item delimiters to ","
+        set langItems to text items of langAnswer
+        set AppleScript's text item delimiters to ""
+        set cleanLangs to {}
+        set langsOk to true
+        repeat with oneLang in langItems
+            set code to do shell script "printf %s " & quoted form of (oneLang as text) & " | tr -d ' ' | tr '[:upper:]' '[:lower:]'"
+            if code is not "" then
+                if knownLangs contains code then
+                    if cleanLangs does not contain code then set end of cleanLangs to code
+                else
+                    set langsOk to false
+                end if
+            end if
+        end repeat
+        if langsOk and (count of cleanLangs) is greater than 0 and (count of cleanLangs) is less than 4 then exit repeat
+        display dialog "Please enter 1 to 3 of the language codes listed, for example: en,tr,es" buttons {"OK"} default button "OK" with title "Subtitle Languages"
+    end repeat
+    set AppleScript's text item delimiters to ","
+    set extraArg to extraArg & " --subtitle-langs " & (cleanLangs as text)
+    set AppleScript's text item delimiters to ""
+
     set progFile to "/tmp/vlc-live-subs-install.progress"
     set logFile to "/tmp/vlc-live-subs-install.log"
     set statusFile to "/tmp/vlc-live-subs-install.exit"
