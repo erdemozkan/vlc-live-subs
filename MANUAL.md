@@ -136,7 +136,10 @@ If the extension is missing from the menu, quit VLC completely and open it again
 
 ## 7. Switching subtitle languages while you watch
 
-All your languages are ready at the same time as separate subtitle tracks. You can switch between them at any moment without stopping the video:
+All your languages are ready at the same time as separate subtitle tracks. You can switch between them at any moment without stopping the video.
+
+> **The Subtitle Track menu stays greyed out until you start Live Subtitles.** A video opened the normal way has no Live AI tracks. First click **Start Live Subtitles** in the extension (section 6). VLC then restarts the video as *Live AI Subtitles [orig,en,…]*, and the tracks appear in the menu.
+
 
 - **Mac:** menu **Subtitles → Subtitle Track →** pick **Live AI (Turkish)**, for example. Or press **S** to step through the tracks.
 - **Windows and Linux:** menu **Subtitle → Sub Track →** pick a track. Or press **V** to step through them.
@@ -159,6 +162,7 @@ Live AI Subtitles also works with video files on your computer:
 | Problem | What to do |
 |---|---|
 | *"Background service offline"* in the extension | Run the installer again. It restarts the helper. |
+| Subtitle Track menu greyed out | Live Subtitles isn't running for this video yet: open the extension and click **Start Live Subtitles**. |
 | No subtitles at first | Normal for the first seconds, or while a model downloads (progress shows on the video). |
 | Subtitles late or with gaps | Use fewer languages (section 5), then try NLLB-200. On live streams, raise the delay to 10000. |
 | Wrong language recognised | Set **Spoken Audio Language** instead of Auto-detect. |
