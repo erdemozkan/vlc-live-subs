@@ -1,0 +1,39 @@
+# vlc-live-subs
+
+> vlc-live-subs (VLC Live AI Subtitles) adds live, translated subtitles to any stream or video file playing in VLC, on macOS, Windows and Linux. Speech recognition (Whisper) and translation (TranslateGemma-4B, NLLB-200 or Gemma-3-1B) run offline on the user's own computer; nothing is sent to the cloud. Subtitles appear as normal tracks in VLC's Subtitle Track menu, one per language: the original words plus up to 3 translations. Free and open source, written in Rust. Current version: 1.2.1.
+
+Key facts:
+
+- Install once (macOS .dmg, Windows setup .exe, Linux .deb, or a one-line script), then use it from VLC: macOS `VLC → Extensions → Live AI Subtitles`, Windows/Linux `View → Live AI Subtitles`.
+- Switch languages while watching: macOS `Subtitles → Subtitle Track` (key S), Windows/Linux `Subtitle → Sub Track` (key V).
+- AI models download once on first use: speech ~182 MB during setup; TranslateGemma-4B ~2.3 GB, NLLB-200 ~616 MB or Gemma-3-1B ~806 MB on the first Start. Works offline afterwards.
+- Recommended: Apple Silicon Mac or a PC with a 4 GB+ graphics card, 16 GB RAM. Minimum: 4-core CPU from 2018+, 8 GB RAM, using NLLB-200.
+- Pick TranslateGemma-4B for the best quality on a capable computer, NLLB-200 for speed or computers without a GPU, Gemma-3-1B for one language on low memory.
+- Fewer subtitle languages means faster subtitles; one language is the fastest.
+
+## Docs
+
+- [User manual](https://github.com/erdemozkan/vlc-live-subs/blob/main/MANUAL.md): system requirements, choosing a model, languages, settings, switching subtitles, video files, troubleshooting
+- [User manual on the web](https://bristolwrites.com/vlclivesubs/manual/): the same, as a web page ([Markdown](https://bristolwrites.com/vlclivesubs/manual/index.md))
+- [README](https://github.com/erdemozkan/vlc-live-subs/blob/main/README.md): install commands, features, measured performance, security, command-line flags
+- [Project page](https://bristolwrites.com/vlclivesubs/): overview and downloads ([Markdown](https://bristolwrites.com/vlclivesubs/index.md))
+
+## Downloads
+
+- [Latest release](https://github.com/erdemozkan/vlc-live-subs/releases/latest): installers for macOS (Apple silicon, Intel), Windows (x86-64) and Linux (x86-64, ARM64), with SHA256SUMS
+- [install.sh](https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh): one-line install for macOS and Linux (`curl -fsSL … | sh`)
+- [install.ps1](https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.ps1): one-line install for Windows PowerShell (`irm … | iex`)
+
+## Source
+
+- [src/pipeline.rs](https://github.com/erdemozkan/vlc-live-subs/blob/main/src/pipeline.rs): ffmpeg proxy, audio feed, voice detection, sentence building, subtitle tracks, sync delay
+- [src/main.rs](https://github.com/erdemozkan/vlc-live-subs/blob/main/src/main.rs): command line, local HTTP service (127.0.0.1:8787), request checks
+- [src/wgpu_llm.rs](https://github.com/erdemozkan/vlc-live-subs/blob/main/src/wgpu_llm.rs): the Rust GPU engine (wgpu: Metal, Vulkan, DirectX 12) that runs the Gemma models from GGUF files
+- [src/llm_translator.rs](https://github.com/erdemozkan/vlc-live-subs/blob/main/src/llm_translator.rs): prompts and retries for LLM translation
+- [src/transcriber.rs](https://github.com/erdemozkan/vlc-live-subs/blob/main/src/transcriber.rs): Whisper speech recognition (whisper.cpp)
+- [vlc/live_subs.lua](https://github.com/erdemozkan/vlc-live-subs/blob/main/vlc/live_subs.lua): the VLC extension window
+
+## Optional
+
+- [Releases and changes](https://github.com/erdemozkan/vlc-live-subs/releases)
+- [Issues](https://github.com/erdemozkan/vlc-live-subs/issues)
