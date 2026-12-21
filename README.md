@@ -155,3 +155,15 @@ http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%
 | [`src/llm_translator.rs`](src/llm_translator.rs) | Context-aware subtitle prompt builder, RAM headroom guard, hot model switching & idle unload |
 | [`packaging/`](packaging/) | Native macOS `.dmg`, Windows Inno Setup `.iss`, Linux `.deb`, and `install.sh` / `install.ps1` one-liners |
 | [`.github/workflows/release.yml`](.github/workflows/release.yml) | Multi-OS GitHub Actions release pipeline |
+
+## License
+
+The code in this repository is released under the [MIT License](LICENSE): free to use, change and share, for any purpose.
+
+The AI models are not part of this repository. The helper downloads them on first use, and each keeps its own license:
+
+| Model | License |
+|---|---|
+| Whisper (speech recognition) | [MIT](https://github.com/openai/whisper/blob/main/LICENSE) |
+| TranslateGemma-4B, Gemma-3-1B | [Gemma Terms of Use](https://ai.google.dev/gemma/terms) |
+| NLLB-200 | [CC-BY-NC 4.0](https://github.com/facebookresearch/fairseq/blob/nllb/LICENSE.model.md): non-commercial use only |

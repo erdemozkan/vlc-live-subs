@@ -2,6 +2,7 @@
 name = "vlc-live-subs"
 version = "1.2.1"
 edition = "2024"
+license = "MIT"
 description = "Cross-platform VLC AI Live Subtitles extension & on-demand delay-proxy (Whisper + TranslateGemma-4B wgpu / NLLB-200)"
 
 [features]
