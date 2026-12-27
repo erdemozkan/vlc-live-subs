@@ -1,6 +1,6 @@
 # vlc-live-subs
 
-> vlc-live-subs (VLC Live AI Subtitles) adds live, translated subtitles to any stream or video file playing in VLC, on macOS, Windows and Linux. Speech recognition (Whisper) and translation (TranslateGemma-4B, NLLB-200 or Gemma-3-1B) run offline on the user's own computer; nothing is sent to the cloud. Subtitles appear as normal tracks in VLC's Subtitle Track menu, one per language: the original words plus up to 3 translations. Free and open source, written in Rust. Current version: 1.2.1.
+> vlc-live-subs (VLC Live AI Subtitles) adds live, translated subtitles to any stream or video file playing in VLC, on macOS, Windows and Linux. Speech recognition (Whisper) and translation (TranslateGemma-4B, NLLB-200 or Gemma-3-1B) run offline on the user's own computer; nothing is sent to the cloud. Subtitles appear as normal tracks in VLC's Subtitle Track menu, one per language: the original words plus up to 3 translations. Free and open source, written in Rust. Current version: 1.2.2.
 
 Key facts:
 

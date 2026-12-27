@@ -1,6 +1,6 @@
 [package]
 name = "vlc-live-subs"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2024"
 license = "MIT"
 description = "Cross-platform VLC AI Live Subtitles extension & on-demand delay-proxy (Whisper + TranslateGemma-4B wgpu / NLLB-200)"
@@ -33,6 +33,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "30.0"
 zip = { version = "9.10", default-features = false, features = ["deflate"] }
 whisper-rs = { version = "0.16.0", features = ["tracing_backend"] }
+
+[dev-dependencies]
+tokio = { version = "1.45", features = ["test-util"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["metal", "tracing_backend"] }

@@ -56,6 +56,7 @@ try {
         throw "vlc-live-subs.exe not found in downloaded archive"
     }
     & $Exe.FullName --install @args
+    if ($LASTEXITCODE -ne 0) { throw "Setup did not finish (code $LASTEXITCODE). See the message above." }
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

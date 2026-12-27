@@ -265,6 +265,7 @@ impl LazyAsr {
             }
         }
 
+        transcriber::check_cpu_support()?;
         let model_path = ensure_model_ready(&self.model_spec).await?;
         let vad_path = if self.no_vad {
             None
@@ -506,7 +507,10 @@ async fn main() -> Result<()> {
             progress_file: cli.progress_file.clone(),
             preferred_langs: cli.subtitle_langs.clone(),
         };
-        run_full_install(LUA_EXTENSION_SOURCE, opts).await?;
+        if let Err(err) = run_full_install(LUA_EXTENSION_SOURCE, opts).await {
+            installer::write_setup_message(&format!("{err:#}"));
+            return Err(err);
+        }
         return Ok(());
     }
 

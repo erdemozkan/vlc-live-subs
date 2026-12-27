@@ -11,6 +11,43 @@ use crate::ebml::SubtitleCue;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Speech recognition is compiled for one processor baseline (`.cargo/config.toml`). Refuse an
+/// older processor with a readable message; running anyway would crash on an illegal instruction.
+pub fn check_cpu_support() -> Result<()> {
+    let mut missing: Vec<&str> = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            missing.push("AVX2");
+        }
+        if !std::arch::is_x86_feature_detected!("fma") {
+            missing.push("FMA");
+        }
+        if !std::arch::is_x86_feature_detected!("f16c") {
+            missing.push("F16C");
+        }
+        if !std::arch::is_x86_feature_detected!("bmi2") {
+            missing.push("BMI2");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            missing.push("dotprod");
+        }
+        if !std::arch::is_aarch64_feature_detected!("fp16") {
+            missing.push("fp16");
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "this computer's processor is too old for live subtitles (it lacks {})",
+        missing.join(", ")
+    )
+}
+
 /// Result of transcribing one audio segment, including Whisper's detected ISO-639-1 language code.
 #[derive(Debug, Clone)]
 pub struct TranscribeOutput {

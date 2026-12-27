@@ -25,7 +25,7 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
     irm https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.ps1 | iex
     ```
 - **Linux (Ubuntu, Debian, Fedora, Arch, Mint — x86-64 & ARM64 — Native, Snap & Flatpak VLC):**
-  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.1_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
+  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.2_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
     ```bash
     curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
@@ -141,7 +141,7 @@ http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%
 | :--- | :--- |
 | [`src/main.rs`](src/main.rs) | CLI, `--service` on-demand lifecycle & 180s idle auto-unloader, dynamic GPU/CPU ASR switching, HTTP routes |
 | [`src/installer.rs`](src/installer.rs) | Cross-platform `--install` / `--uninstall` (macOS LaunchAgent, Windows `HKCU\...\Run` + hidden VBS, Linux `systemd --user` + Flatpak/Snap VLC) & auto-`ffmpeg` downloader |
-| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.1`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
+| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.2`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
 | [`src/pipeline.rs`](src/pipeline.rs) | Dual-output `ffmpeg` stream-copy + 16 kHz PCM tee, `<= 2.5 Mbps` HLS resolver, 10 s HLS pacer |
 | [`src/fmp4.rs`](src/fmp4.rs) | Pure-Rust fMP4 `moov` rewriter + multi-track `tx3g` subtitle fragment injector |
 | [`src/ebml.rs`](src/ebml.rs) | Pure-Rust Matroska/EBML subtitle injector (`/stream.mkv`, `/test.mkv`) |

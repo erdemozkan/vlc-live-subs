@@ -18,7 +18,7 @@ Live subtitles for any stream or video file in VLC, made on your own computer. N
 
 | | Minimum (works) | Recommended (smooth with 3 languages) |
 |---|---|---|
-| **Computer** | 64-bit, 4-core processor from 2018 or newer | Apple Silicon Mac (M1 or newer), or a PC with a graphics card |
+| **Computer** | 64-bit, 4-core processor from 2018 or newer, with AVX2 (most have it; some Pentium and Celeron models don't) | Apple Silicon Mac (M1 or newer), or a PC with a graphics card |
 | **Memory (RAM)** | 8 GB | 16 GB |
 | **Graphics** | Not needed with the NLLB engine | Apple Silicon, or a graphics card with 4 GB+ of its own memory (DirectX 12 or Vulkan) |
 | **Free disk space** | 2 GB | 5 GB (room for two engines) |
@@ -164,6 +164,8 @@ Live AI Subtitles also works with video files on your computer:
 | Problem | What to do |
 |---|---|
 | *"Background service offline"* in the extension | Run the installer again. It restarts the helper. |
+| *"This computer's processor is too old"* | The processor lacks AVX2 (Intel/AMD) or dot-product instructions (ARM), which speech recognition needs. |
+| Setup says a download failed | Everything else is installed. Press **Start Live Subtitles** in VLC to try the download again, and check your firewall and free disk space. |
 | Subtitle Track menu greyed out | Live Subtitles isn't running for this video yet: open the extension and click **Start Live Subtitles**. |
 | No subtitles at first | Normal for the first seconds, or while a model downloads (progress shows on the video). |
 | Subtitles late or with gaps | Use fewer languages (section 5), then try NLLB-200. On live streams, raise the delay to 10000. |

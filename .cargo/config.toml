@@ -1,0 +1,16 @@
+# whisper.cpp tunes itself to the machine that compiles it unless told otherwise. A release built
+# on a CI machine with AVX-512 then crashes (illegal instruction) on processors without it.
+# These settings pin one baseline for every build; whisper-rs-sys forwards GGML_* to CMake.
+# Keep them in step with `check_cpu_support` in src/transcriber.rs.
+[env]
+GGML_NATIVE = { value = "OFF", force = true }
+# x86-64: AVX2 generation (Intel 2013+, AMD 2015+). Ignored on ARM.
+GGML_SSE42 = { value = "ON", force = true }
+GGML_AVX = { value = "ON", force = true }
+GGML_AVX2 = { value = "ON", force = true }
+GGML_BMI2 = { value = "ON", force = true }
+GGML_FMA = { value = "ON", force = true }
+GGML_F16C = { value = "ON", force = true }
+GGML_AVX512 = { value = "OFF", force = true }
+# ARM64: every Apple Silicon Mac, Raspberry Pi 5 and newer boards. Ignored on x86-64.
+GGML_CPU_ARM_ARCH = { value = "armv8.2-a+dotprod+fp16", force = true }

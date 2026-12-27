@@ -2,7 +2,7 @@
 ; Builds a 1-click user-mode `vlc-live-subs-windows-x86_64-setup.exe` (no UAC admin prompt needed)
 ; with live download progress for Core Speech AI (~182 MB) and optional full offline preload.
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.1"
+  #define MyAppVersion "1.2.2"
 #endif
 #ifndef MyBinPath
   #define MyBinPath "..\..\target\release\vlc-live-subs.exe"
@@ -38,11 +38,6 @@ Name: "preload_nllb"; Description: "Also pre-download NLLB-200 Fast CPU Translat
 
 [Files]
 Source: "{#MyBinPath}"; DestDir: "{app}"; Flags: ignoreversion
-
-[Run]
-Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --subtitle-langs {code:GetSubtitleLangs}"; StatusMsg: "Downloading Core Speech AI (~182 MB) and configuring VLC Extension (see progress window)..."; Tasks: not preload_gemma and not preload_nllb; Flags: waituntilterminated
-Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --subtitle-langs {code:GetSubtitleLangs} --prefetch-translator translategemma-4b"; StatusMsg: "Downloading Core Speech AI + TranslateGemma-4B (~2.5 GB) (see live progress window)..."; Tasks: preload_gemma; Flags: waituntilterminated
-Filename: "{app}\vlc-live-subs.exe"; Parameters: "--install --subtitle-langs {code:GetSubtitleLangs} --prefetch-translator nllb"; StatusMsg: "Downloading Core Speech AI + NLLB-200 (~800 MB) (see live progress window)..."; Tasks: preload_nllb and not preload_gemma; Flags: waituntilterminated
 
 [UninstallRun]
 Filename: "{app}\vlc-live-subs.exe"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallVLCLiveSubs"
@@ -113,4 +108,76 @@ begin
   Result := CleanLangs(LangPage.Values[0]);
   if Result = '' then
     Result := 'en,tr,es';
+end;
+
+{ An older helper that is still running would keep vlc-live-subs.exe locked. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM vlc-live-subs.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Result := '';
+end;
+
+{ What the helper's setup wrote for us, or '' when there was nothing to say. }
+function SetupMessage: String;
+var
+  Raw: AnsiString;
+begin
+  Result := '';
+  if LoadStringFromFile(ExpandConstant('{localappdata}\vlc-live-subs\setup-message.txt'), Raw) then
+    Result := Trim(String(Raw));
+end;
+
+{ Runs the helper's own setup (downloads, VLC extension, background service) and never lets a
+  failure pass silently: the user sees the reason and can try again. }
+procedure RunHelperSetup;
+var
+  Params, Status, Reason: String;
+  Code: Integer;
+  Started: Boolean;
+begin
+  Params := '--install --subtitle-langs ' + GetSubtitleLangs('');
+  Status := 'Downloading Core Speech AI (~182 MB) and configuring the VLC extension (see progress window)...';
+  if WizardIsTaskSelected('preload_gemma') then
+  begin
+    Params := Params + ' --prefetch-translator translategemma-4b';
+    Status := 'Downloading Core Speech AI + TranslateGemma-4B (~2.5 GB) (see progress window)...';
+  end
+  else if WizardIsTaskSelected('preload_nllb') then
+  begin
+    Params := Params + ' --prefetch-translator nllb';
+    Status := 'Downloading Core Speech AI + NLLB-200 (~800 MB) (see progress window)...';
+  end;
+  WizardForm.StatusLabel.Caption := Status;
+
+  while True do
+  begin
+    DeleteFile(ExpandConstant('{localappdata}\vlc-live-subs\setup-message.txt'));
+    Code := -1;
+    Started := Exec(ExpandConstant('{app}\vlc-live-subs.exe'), Params, '', SW_SHOW, ewWaitUntilTerminated, Code);
+    Reason := SetupMessage;
+    if Started and (Code = 0) then
+    begin
+      if Reason <> '' then
+        SuppressibleMsgBox(Reason, mbInformation, MB_OK, IDOK);
+      exit;
+    end;
+    if Reason = '' then
+    begin
+      if Started then
+        Reason := 'The setup helper stopped unexpectedly (code ' + IntToStr(Code) + ').'
+      else
+        Reason := 'The setup helper could not start: ' + SysErrorMessage(Code);
+    end;
+    if SuppressibleMsgBox('VLC Live AI Subtitles is not ready yet.'#13#10#13#10 + Reason + #13#10#13#10 +
+      'Try again? Finished downloads are kept.', mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+      exit;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RunHelperSetup;
 end;

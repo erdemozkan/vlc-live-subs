@@ -32,6 +32,8 @@ jobs:
         run: brew install cmake || true
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
+      - name: Check the binary is not tuned to this machine
+        run: bash packaging/check-cpu-baseline.sh "target/${{ matrix.target }}/release"
       - name: Package .dmg, standalone binary, and .tar.gz
         run: |
           chmod +x packaging/macos/build-dmg.sh packaging/install.sh
@@ -66,6 +68,10 @@ jobs:
           sudo apt-get install -y cmake clang libclang-dev pkg-config libssl-dev libvulkan-dev
       - name: Build release binary
         run: cargo build --release
+      - name: Check the binary is not tuned to this machine
+        run: bash packaging/check-cpu-baseline.sh target/release
+      - name: Install it and play the test stream
+        run: bash packaging/smoke-test.sh target/release/vlc-live-subs
       - name: Package .deb, standalone binary, and .tar.gz
         run: |
           chmod +x packaging/linux/build-deb.sh packaging/install.sh
@@ -104,6 +110,13 @@ jobs:
           $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check the binary is not tuned to this machine
+        shell: bash
+        run: bash packaging/check-cpu-baseline.sh target/release
+      - name: Install it and play the test stream
+        shell: bash
+        run: bash packaging/smoke-test.sh target/release/vlc-live-subs.exe
       - name: Build Windows Setup .exe (Inno Setup), standalone .exe, and .zip
         shell: pwsh
         run: |

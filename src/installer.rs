@@ -502,6 +502,116 @@ impl Default for InstallOptions {
     }
 }
 
+/// Run a download step up to 3 times. Finished files are kept and partial ones resume.
+async fn with_retries<T, F, Fut>(what: &str, mut step: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        match step().await {
+            Ok(v) => return Ok(v),
+            Err(err) if attempt < ATTEMPTS => {
+                println!("      {what}: {err:#}. Trying again ({attempt} of {} retries)...", ATTEMPTS - 1);
+                tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Where setup leaves a message (a failure, or something to know) for the Windows wizard, whose
+/// progress window closes as soon as setup ends.
+fn setup_message_path() -> Result<PathBuf> {
+    Ok(app_home_dir()?.join("setup-message.txt"))
+}
+
+/// Write the wizard's message as plain ASCII (Inno Setup reads it as ANSI); empty removes it.
+pub fn write_setup_message(message: &str) {
+    let Ok(path) = setup_message_path() else { return };
+    if message.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let ascii: String = message.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect();
+    let _ = std::fs::write(path, ascii);
+}
+
+/// Setup step 3: download the speech models, and the translator if one was picked.
+async fn prefetch_models(opts: &InstallOptions) -> Result<()> {
+    let cached_before = check_cached_models(&opts.whisper_model);
+    let has_extra_translator = opts
+        .prefetch_translator
+        .as_deref()
+        .map(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let speech_end_pct = if has_extra_translator { 52 } else { 85 };
+
+    if cached_before.vad_cached && cached_before.whisper_cached {
+        report_installer_milestone(
+            speech_end_pct,
+            "Step 3 of 5: Core Speech AI Ready",
+            "Whisper + Silero VAD already cached locally.",
+        );
+        let _ = ensure_vad_model_ready(None).await?;
+        let _ = ensure_model_ready(&opts.whisper_model).await?;
+        println!(
+            "[3/5] Verified Core Speech AI (Whisper `{}` + Silero VAD): already cached!",
+            opts.whisper_model
+        );
+    } else {
+        println!(
+            "[3/5] Downloading Core Speech AI (Silero VAD + Whisper `{}`, ~182 MB)...",
+            opts.whisper_model
+        );
+        configure_installer_progress(
+            true,
+            None,
+            30,
+            34,
+            "Step 3 of 5: Downloading Silero Voice Detector",
+        );
+        let _ = ensure_vad_model_ready(None).await?;
+
+        configure_installer_progress(
+            true,
+            None,
+            34,
+            speech_end_pct,
+            &format!("Step 3 of 5: Downloading Whisper Speech AI ({})", opts.whisper_model),
+        );
+        let _ = ensure_model_ready(&opts.whisper_model).await?;
+        println!("      Core Speech AI cached and ready!");
+    }
+
+    if let Some(ref tr) = opts.prefetch_translator {
+        let norm = tr.trim().to_ascii_lowercase();
+        if !norm.is_empty() && norm != "none" {
+            println!("      Pre-downloading AI Translation Model (`{norm}`)...");
+            configure_installer_progress(
+                true,
+                None,
+                speech_end_pct,
+                88,
+                &format!("Step 3 of 5: Downloading AI Translator ({norm})"),
+            );
+            if norm == "nllb" || norm == "nllb-200" {
+                let _ = ensure_nllb_model_ready(None).await?;
+            } else {
+                let _ = ensure_llm_model_ready(&norm).await?;
+            }
+            println!("      Translation model `{norm}` cached and ready!");
+        }
+    }
+    Ok(())
+}
+
 /// Full 1-command installation across macOS, Windows, and Linux:
 /// 1. Installs the `vlc-live-subs` engine binary
 /// 2. Verifies or downloads standalone `ffmpeg` (with live `%` progress)
@@ -512,6 +622,9 @@ impl Default for InstallOptions {
 pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<()> {
     println!("=== Installing VLC Live AI Subtitles (v{}) ===", env!("CARGO_PKG_VERSION"));
     println!("This setup configures your VLC Extension, background AI helper, FFmpeg, and Core Speech AI.\n");
+
+    write_setup_message("");
+    crate::transcriber::check_cpu_support()?;
 
     // Ask first, so nobody has to wait through the downloads to answer.
     let interactive = opts.progress_file.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -563,8 +676,20 @@ pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<
         30,
         "Step 2 of 5: Verifying FFmpeg Media Engine",
     );
-    let ffmpeg_path = ensure_ffmpeg_ready("ffmpeg").await?;
-    println!("[2/5] Verified ffmpeg: {ffmpeg_path}");
+    // A failed download must not leave a half-finished setup: everything here is also fetched on
+    // first use, so note it, finish installing, and tell the user at the end.
+    let mut notices: Vec<String> = Vec::new();
+    let ffmpeg_path = match with_retries("FFmpeg", || ensure_ffmpeg_ready("ffmpeg")).await {
+        Ok(path) => {
+            println!("[2/5] Verified ffmpeg: {path}");
+            path
+        }
+        Err(err) => {
+            println!("[2/5] WARNING: ffmpeg is not ready: {err:#}");
+            notices.push(format!("FFmpeg could not be downloaded ({err:#})."));
+            "ffmpeg".to_string()
+        }
+    };
 
     // 3. Pre-download Core Speech AI (`Silero VAD` + `Whisper`) with real-time progress bar
     // so speech transcription is ready immediately on first launch in VLC!
@@ -576,69 +701,9 @@ pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<
         );
         println!("[3/5] Skipped AI model preload (will auto-download with live % inside VLC).");
     } else {
-        let cached_before = check_cached_models(&opts.whisper_model);
-        let has_extra_translator = opts
-            .prefetch_translator
-            .as_deref()
-            .map(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("none"))
-            .unwrap_or(false);
-        let speech_end_pct = if has_extra_translator { 52 } else { 85 };
-
-        if cached_before.vad_cached && cached_before.whisper_cached {
-            report_installer_milestone(
-                speech_end_pct,
-                "Step 3 of 5: Core Speech AI Ready",
-                "Whisper + Silero VAD already cached locally.",
-            );
-            let _ = ensure_vad_model_ready(None).await?;
-            let _ = ensure_model_ready(&opts.whisper_model).await?;
-            println!(
-                "[3/5] Verified Core Speech AI (Whisper `{}` + Silero VAD): already cached!",
-                opts.whisper_model
-            );
-        } else {
-            println!(
-                "[3/5] Downloading Core Speech AI (Silero VAD + Whisper `{}`, ~182 MB)...",
-                opts.whisper_model
-            );
-            configure_installer_progress(
-                true,
-                None,
-                30,
-                34,
-                "Step 3 of 5: Downloading Silero Voice Detector",
-            );
-            let _ = ensure_vad_model_ready(None).await?;
-
-            configure_installer_progress(
-                true,
-                None,
-                34,
-                speech_end_pct,
-                &format!("Step 3 of 5: Downloading Whisper Speech AI ({})", opts.whisper_model),
-            );
-            let _ = ensure_model_ready(&opts.whisper_model).await?;
-            println!("      Core Speech AI cached and ready!");
-        }
-
-        if let Some(ref tr) = opts.prefetch_translator {
-            let norm = tr.trim().to_ascii_lowercase();
-            if !norm.is_empty() && norm != "none" {
-                println!("      Pre-downloading AI Translation Model (`{norm}`)...");
-                configure_installer_progress(
-                    true,
-                    None,
-                    speech_end_pct,
-                    88,
-                    &format!("Step 3 of 5: Downloading AI Translator ({norm})"),
-                );
-                if norm == "nllb" || norm == "nllb-200" {
-                    let _ = ensure_nllb_model_ready(None).await?;
-                } else {
-                    let _ = ensure_llm_model_ready(&norm).await?;
-                }
-                println!("      Translation model `{norm}` cached and ready!");
-            }
+        if let Err(err) = with_retries("AI models", || prefetch_models(&opts)).await {
+            println!("[3/5] WARNING: the AI models are not ready: {err:#}");
+            notices.push(format!("The AI models could not be downloaded ({err:#})."));
         }
     }
 
@@ -723,6 +788,14 @@ pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<
             "Auto-downloads on 1st use inside VLC (video plays immediately with live % on screen!)"
         }
     );
+    if !notices.is_empty() {
+        let text = format!(
+            "{} Everything else is installed. The download starts again the first time you press Start in VLC. If it keeps failing, check your internet connection, firewall and free disk space.",
+            notices.join(" ")
+        );
+        println!("\nNOTE: {text}");
+        write_setup_message(&text);
+    }
     println!("\nHow to use:");
     println!("  1. Open (or restart) VLC Media Player and play any stream or video.");
     #[cfg(target_os = "macos")]
@@ -758,6 +831,16 @@ pub fn run_full_uninstall() -> Result<()> {
 
     println!("Uninstalled cleanly. (Cached AI models in your OS cache folder were kept; delete the `vlc-live-subs` cache folder if you also want to reclaim model disk space.)");
     Ok(())
+}
+
+/// The process ids in `pgrep` output, without `own`.
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn other_pids(pgrep_output: &str, own: u32) -> Vec<u32> {
+    pgrep_output
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .filter(|pid| *pid != own)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -953,8 +1036,10 @@ fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Resul
 
 #[cfg(target_os = "windows")]
 fn stop_background_service() -> Result<()> {
+    // The installer has the same image name: without the filter taskkill ends setup itself.
+    let not_us = format!("PID ne {}", std::process::id());
     let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "vlc-live-subs.exe"])
+        .args(["/F", "/IM", "vlc-live-subs.exe", "/FI", &not_us])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -1067,11 +1152,16 @@ fn stop_background_service() -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = Command::new("pkill")
-        .args(["-x", "vlc-live-subs"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // The installer has the same process name, so `pkill -x` would end setup itself.
+    if let Ok(out) = Command::new("pgrep").args(["-x", "vlc-live-subs"]).output() {
+        for pid in other_pids(&String::from_utf8_lossy(&out.stdout), std::process::id()) {
+            let _ = Command::new("kill")
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
     Ok(())
 }
 
@@ -1095,6 +1185,33 @@ fn stop_and_remove_service() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_the_service_never_targets_the_installer() {
+        assert_eq!(other_pids("101\n202\n303\n", 202), vec![101, 303]);
+        assert!(other_pids("202\n", 202).is_empty());
+        assert!(other_pids("", 202).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn downloads_are_retried_then_reported() {
+        let mut calls = 0;
+        let ok = with_retries("x", || {
+            calls += 1;
+            let n = calls;
+            async move { if n < 3 { bail!("offline") } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(ok.unwrap(), 3);
+        let mut calls = 0;
+        let failed: Result<()> = with_retries("x", || {
+            calls += 1;
+            async { bail!("offline") }
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(calls, 3);
+    }
 
     #[test]
     fn preferred_languages_are_validated_and_capped_at_three() {
