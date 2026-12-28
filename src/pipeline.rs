@@ -398,7 +398,8 @@ pub async fn start_mkv_proxy(
         }
     }
 
-    tracing::info!(?source, delay_ms = config.delay_ms, "spawning ffmpeg proxy pipeline");
+    tracing::info!(delay_ms = config.delay_ms, "spawning ffmpeg proxy pipeline");
+    tracing::debug!(?source, "source");
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn `{}`", config.ffmpeg_bin))?;
@@ -903,10 +904,10 @@ async fn translate_and_enqueue_sentence(
         start_ms = sentence.start_ms,
         end_ms = sentence.end_ms,
         lang = %sentence.detected_lang,
-        src = %sentence.text,
-        tracks = ?texts,
         "translated complete sentence"
     );
+    // What was said, and what is being watched, never goes into the normal log.
+    tracing::debug!(src = %sentence.text, tracks = ?texts, "sentence text");
 
     let distributed = distribute_sentence_cues(sentence.start_ms, sentence.end_ms, texts);
 
@@ -1336,7 +1337,8 @@ pub async fn start_fmp4_proxy(
         }
     }
 
-    tracing::info!(?source, delay_ms = config.delay_ms, "spawning ffmpeg fMP4 proxy pipeline");
+    tracing::info!(delay_ms = config.delay_ms, "spawning ffmpeg fMP4 proxy pipeline");
+    tracing::debug!(?source, "source");
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn `{}`", config.ffmpeg_bin))?;
@@ -1731,10 +1733,9 @@ async fn resolve_hls_variant_url(master_url: &str) -> ResolvedMedia {
         }
         tracing::info!(
             bandwidth = bw,
-            video_url = %video_url,
-            audio_url = ?audio_url,
             "resolved HLS master playlist to smooth live variant (<= 2.5 Mbps)"
         );
+        tracing::debug!(video_url = %video_url, audio_url = ?audio_url, "variant");
         return ResolvedMedia {
             video_url,
             audio_url,

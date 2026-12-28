@@ -157,6 +157,7 @@ Live AI Subtitles also works with video files on your computer:
 
 - Subtitles appear only when they are **in sync** with the picture. A subtitle that would come late is left out.
 - The first 20–30 seconds may have no subtitles while the AI models load. After that, the helper reads the speech ahead of the picture, and subtitles keep up.
+- You can't skip forward or back while live subtitles are on, and the video always starts from the beginning: VLC receives it as a live stream.
 - With 3 languages, a sentence is sometimes skipped to stay in sync. Fewer languages means fewer skips.
 
 ## 9. Troubleshooting
