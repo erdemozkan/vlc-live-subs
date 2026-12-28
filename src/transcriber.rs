@@ -200,9 +200,6 @@ impl Drop for PooledState<'_> {
     }
 }
 
-/// This build can run Whisper on a graphics card at all (the Windows and Linux downloads cannot).
-const BUILT_WITH_GPU: bool = cfg!(any(target_os = "macos", feature = "vulkan", feature = "cuda"));
-
 /// How much audio Whisper looks at, in its 20 ms steps. It always works through a full 30 seconds
 /// (1500 steps), even for a 4-second sentence, which processors cannot do in time. The sentence
 /// plus three quarters of its length as room gives nearly the same text about 4 times faster; with
@@ -277,7 +274,7 @@ impl WhisperRsTranscriber {
             language: lang,
             translate,
             threads,
-            on_gpu: use_gpu && BUILT_WITH_GPU,
+            on_gpu: use_gpu && crate::cpu_turn::BUILT_WITH_GPU,
         })
     }
 }
@@ -315,6 +312,7 @@ impl Transcriber for WhisperRsTranscriber {
             }
 
             tokio::task::spawn_blocking(move || {
+                let _turn = crate::cpu_turn::take();
                 let t0 = Instant::now();
                 let mut guard = states.take()?;
 

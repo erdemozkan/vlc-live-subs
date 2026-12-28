@@ -125,6 +125,7 @@ impl NllbTranslator {
         let input = trimmed.to_string();
 
         tokio::task::spawn_blocking(move || {
+            let _turn = crate::cpu_turn::take();
             let t0 = Instant::now();
             let mut opts: TranslationOptions<String, String> = TranslationOptions::default();
             opts.beam_size = 2; // Fast beam search (~40-90 ms per subtitle line)
@@ -220,6 +221,7 @@ impl NllbTranslator {
         let orig_fallback = trimmed.to_string();
 
         let batch_outputs = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let _turn = crate::cpu_turn::take();
             let t0 = Instant::now();
             let mut opts: TranslationOptions<String, String> = TranslationOptions::default();
             // Beam=2 gives clean full-sentence grammar while keeping 3-language batched latency low.
