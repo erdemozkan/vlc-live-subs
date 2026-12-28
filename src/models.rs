@@ -475,6 +475,9 @@ pub fn clear_model_progress() {
     }
 }
 
+/// Put this in front of a `set_model_error` message that only informs: subtitles still work.
+pub const NOT_AN_ERROR: &str = "note:";
+
 /// Record a visible error message so VLC displays it on-screen for 15 seconds instead of failing silently.
 pub fn set_model_error(msg: &str) {
     if let Ok(mut g) = hub().lock() {
@@ -520,7 +523,10 @@ pub fn current_on_screen_banner() -> Option<String> {
     }
     if let (Some(err), Some(until)) = (&g.snap.error_message, g.snap.error_until) {
         if Instant::now() < until {
-            return Some(format!("[AI Setup Error] {err}"));
+            return Some(match err.strip_prefix(NOT_AN_ERROR) {
+                Some(note) => format!("[Live AI] {note}"),
+                None => format!("[AI Setup Error] {err}"),
+            });
         }
     }
     None

@@ -28,7 +28,7 @@ local ENGINES = {
         llm_model = "",
         cache_key = "nllb_cached",
         size_hint = "~616 MB",
-        base_label = "NLLB-200 INT8 (Fast & Lightweight CPU)"
+        base_label = "NLLB-200 INT8 (Fast and Lightweight CPU)"
     },
     {
         id = 3,
@@ -61,7 +61,7 @@ function descriptor()
         title = "Live AI Subtitles",
         version = "1.2.2",
         author = "vlc-live-subs",
-        shortdesc = "Live multilingual AI subtitles (TranslateGemma-4B & NLLB-200)",
+        shortdesc = "Live multilingual AI subtitles (TranslateGemma-4B or NLLB-200)",
         description = "On-demand live multilingual subtitles injected natively into VLC's Subtitles -> Sub Track menu.",
         capabilities = {}
     }
@@ -249,7 +249,7 @@ function activate()
     input_proxy = dlg:add_text_input(saved.proxy or "http://127.0.0.1:8787", 2, 7, 1, 1)
 
     dlg:add_button("Start Live Subtitles", start_proxy, 1, 8, 1, 1)
-    dlg:add_button("Refresh URL & Progress", refresh_url, 2, 8, 1, 1)
+    dlg:add_button("Refresh URL and Progress", refresh_url, 2, 8, 1, 1)
 
     lbl_status = dlg:add_label(format_health_banner(last_health), 1, 9, 2, 1)
     dlg:add_label('<a href="' .. MANUAL_URL .. '">User manual: which model to pick, languages, switching subtitles</a>', 1, 10, 2, 1)

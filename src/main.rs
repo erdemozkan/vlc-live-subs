@@ -46,7 +46,7 @@ use crate::languages::{LANGUAGES, display_name, to_iso639_2, to_whisper_code};
 use crate::llm_translator::LazyLlmTranslator;
 use crate::models::{
     CachedModelsStatus, check_cached_models, clear_model_progress, current_progress_snapshot,
-    ensure_model_ready, ensure_vad_model_ready, set_model_error, set_model_stage,
+    NOT_AN_ERROR, ensure_model_ready, ensure_vad_model_ready, set_model_error, set_model_stage,
 };
 use crate::pipeline::{
     LoadedAiBundle, PipelineAiInit, PipelineConfig, SourceSpec, SubtitleTrackConfig,
@@ -852,7 +852,7 @@ async fn load_ai_bundle_for_stream(
                     // model: translate with NLLB on the CPU rather than show no subtitles.
                     tracing::warn!("LLM translator unavailable, using NLLB instead: {err:#}");
                     let nllb = state.nllb_translator.get_or_load().await?;
-                    set_model_error(&format!("LLM unavailable, using NLLB: {err}"));
+                    set_model_error(&format!("{NOT_AN_ERROR}Using the NLLB engine instead: {err}"));
                     return Ok(LoadedAiBundle {
                         transcriber,
                         vad_model_path: vad_path,
