@@ -14,7 +14,5 @@ GGML_F16C = { value = "ON", force = true }
 GGML_AVX512 = { value = "OFF", force = true }
 # ARM64: every Apple Silicon Mac, Raspberry Pi 5 and newer boards. Ignored on x86-64.
 GGML_CPU_ARM_ARCH = { value = "armv8.2-a+dotprod+fp16", force = true }
-# Windows (MSVC): the `cmake` crate replaces CMake's release flags and loses /O2, which left
-# whisper.cpp and CTranslate2 unoptimised and many times slower. cl.exe appends `_CL_` to every
-# command line. Other compilers ignore it.
-_CL_ = { value = "/O2 /DNDEBUG", force = true }
+# Windows (MSVC) only: compile whisper.cpp and CTranslate2 with /O2 (see that file).
+CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc = { value = "packaging/windows/msvc-release.cmake", relative = true, force = true }

@@ -24,3 +24,16 @@ if [ "$found" -eq 0 ]; then
     echo "error: no whisper.cpp CMakeCache.txt under $1" >&2; ls "$1" "$1/build" >&2
     exit 1
 fi
+
+# Windows: the engines must be compiled with optimisation (packaging/windows/msvc-release.cmake).
+while IFS= read -r proj; do
+    [ -n "$proj" ] || continue
+    if awk '/<ItemDefinitionGroup/ { r = /Release[|]/ } r && /<Optimization>MaxSpeed/ { ok = 1 } END { exit !ok }' "$proj"; then
+        echo "ok: $proj is optimised"
+    else
+        echo "error: $proj is compiled without /O2" >&2
+        exit 1
+    fi
+done <<LIST
+$(find "$1" target \( -name ggml-cpu.vcxproj -o -name whisper.vcxproj -o -name ctranslate2.vcxproj \) 2>/dev/null | sort -u)
+LIST
