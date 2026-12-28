@@ -200,6 +200,18 @@ impl Drop for PooledState<'_> {
     }
 }
 
+/// This build can run Whisper on a graphics card at all (the Windows and Linux downloads cannot).
+const BUILT_WITH_GPU: bool = cfg!(any(target_os = "macos", feature = "vulkan", feature = "cuda"));
+
+/// How much audio Whisper looks at, in its 20 ms steps. It always works through a full 30 seconds
+/// (1500 steps), even for a 4-second sentence, which processors cannot do in time. The sentence
+/// plus three quarters of its length as room gives nearly the same text about 4 times faster; with
+/// less room (256 steps for 4.5 s) it starts repeating itself.
+fn cpu_audio_ctx(samples: usize) -> i32 {
+    let steps = samples.div_ceil(320) * 7 / 4;
+    steps.next_multiple_of(64).clamp(384, 1500) as i32
+}
+
 /// In-process open-source Whisper transcriber powered by `whisper-rs` (`whisper.cpp`).
 /// Uses Metal automatically on Apple Silicon, Vulkan/CUDA when compiled with those features,
 /// and fast multi-threaded CPU SIMD as a universal fallback.
@@ -210,6 +222,8 @@ pub struct WhisperRsTranscriber {
     language: Option<String>,
     translate: bool,
     threads: i32,
+    /// Whisper runs on a graphics card, not on the processor.
+    on_gpu: bool,
 }
 
 impl WhisperRsTranscriber {
@@ -263,6 +277,7 @@ impl WhisperRsTranscriber {
             language: lang,
             translate,
             threads,
+            on_gpu: use_gpu && BUILT_WITH_GPU,
         })
     }
 }
@@ -288,6 +303,7 @@ impl Transcriber for WhisperRsTranscriber {
             .map(str::to_string);
         let translate = self.translate;
         let threads = self.threads;
+        let audio_ctx = if self.on_gpu { 0 } else { cpu_audio_ctx(pcm.len()) };
 
         Box::pin(async move {
             // Fast silence gate before invoking Whisper.
@@ -304,6 +320,7 @@ impl Transcriber for WhisperRsTranscriber {
 
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
                 params.set_n_threads(threads);
+                params.set_audio_ctx(audio_ctx);
                 params.set_language(language.as_deref());
                 params.set_translate(translate);
                 // Disable Whisper temperature fallback retries (which can 5x latency and produce
@@ -468,4 +485,18 @@ fn format_mm_ss(ms: u64) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+#[cfg(test)]
+mod audio_ctx_tests {
+    use super::cpu_audio_ctx;
+
+    #[test]
+    fn audio_window_covers_the_sentence_with_room_to_spare() {
+        assert_eq!(cpu_audio_ctx(16_000), 384);
+        assert_eq!(cpu_audio_ctx(16_000 * 4), 384);
+        assert_eq!(cpu_audio_ctx(16_000 * 9), 832);
+        assert_eq!(cpu_audio_ctx(16_000 * 30), 1500);
+        assert_eq!(cpu_audio_ctx(16_000 * 60), 1500);
+    }
 }
