@@ -3,8 +3,9 @@
 # usage: check-cpu-baseline.sh <cargo release dir, e.g. target/release>
 set -eu
 found=0
-for cache in "$1"/build/whisper-rs-sys-*/out/build/CMakeCache.txt; do
-    [ -f "$cache" ] || continue
+# Cargo's folder layout differs between versions, so search for the file.
+while IFS= read -r cache; do
+    [ -n "$cache" ] || continue
     found=1
     for want in GGML_NATIVE=OFF GGML_AVX512=OFF GGML_AVX2=ON; do
         name="${want%%=*}"
@@ -16,8 +17,10 @@ for cache in "$1"/build/whisper-rs-sys-*/out/build/CMakeCache.txt; do
         fi
     done
     echo "ok: $cache uses the portable CPU baseline"
-done
+done <<LIST
+$(find "$1" target -name CMakeCache.txt -path '*whisper-rs-sys*' 2>/dev/null | sort -u)
+LIST
 if [ "$found" -eq 0 ]; then
-    echo "error: no whisper.cpp CMakeCache.txt under $1/build" >&2
+    echo "error: no whisper.cpp CMakeCache.txt under $1" >&2; ls "$1" "$1/build" >&2
     exit 1
 fi
