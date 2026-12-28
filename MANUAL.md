@@ -80,14 +80,29 @@ Setup asks: **"Which languages should subtitles be translated into? Pick up to 3
 - **Terminal (`install.sh` or `install.ps1`):** the question appears in the terminal; press Enter to keep the suggestion.
 - **Linux .deb:** this installer can't ask. Run `vlc-live-subs --install` afterwards, or set the languages in the extension.
 
-Type the language codes separated by commas, for example `en,tr,es`:
+Type the language codes separated by commas, for example `en,tr,es`. These codes work during setup and in the extension:
+
+#### All 43 languages
 
 | Code | Language | Code | Language | Code | Language |
 |---|---|---|---|---|---|
-| `en` | English | `fr` | French | `zh` | Chinese |
-| `de` | German | `tr` | Turkish | `ar` | Arabic |
-| `it` | Italian | `ja` | Japanese | `ru` | Russian |
-| `es` | Spanish | `ko` | Korean | `pt` | Portuguese |
+| `ar` | Arabic | `de` | German | `ru` | Russian |
+| `hy` | Armenian | `el` | Greek | `sr` | Serbian |
+| `az` | Azerbaijani | `he` | Hebrew | `sk` | Slovak |
+| `bn` | Bengali | `hi` | Hindi | `es` | Spanish |
+| `bg` | Bulgarian | `hu` | Hungarian | `sw` | Swahili |
+| `ca` | Catalan | `id` | Indonesian | `sv` | Swedish |
+| `zh` | Chinese | `it` | Italian | `tl` | Tagalog |
+| `hr` | Croatian | `ja` | Japanese | `ta` | Tamil |
+| `cs` | Czech | `ko` | Korean | `th` | Thai |
+| `da` | Danish | `ms` | Malay | `tr` | Turkish |
+| `nl` | Dutch | `no` | Norwegian | `uk` | Ukrainian |
+| `en` | English | `fa` | Persian | `ur` | Urdu |
+| `fi` | Finnish | `pl` | Polish | `vi` | Vietnamese |
+| `fr` | French | `pt` | Portuguese |  |  |
+| `ka` | Georgian | `ro` | Romanian |  |  |
+
+English, Turkish and Spanish are tested the most. The extension's **Spoken Audio Language** list is shorter: if the language of the video isn't there, leave it on **Auto-detect**.
 
 The extension starts with these languages. Run setup again at any time to change them, or give them directly: `vlc-live-subs --install --subtitle-langs en,tr`.
 
