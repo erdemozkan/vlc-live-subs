@@ -21,3 +21,9 @@ echo "played $size bytes"
 [ "$size" -gt 50000 ] || { echo "error: the test stream did not play" >&2; exit 1; }
 health >/dev/null || { echo "error: the helper crashed while playing" >&2; exit 1; }
 echo "ok: installed, played, still running"
+
+# Real speech: recognition and translation speed on this machine.
+if [ -n "${LOCALAPPDATA:-}" ]; then bin="$(cygpath -u "$LOCALAPPDATA")/vlc-live-subs/bin"; ext=.exe
+else bin="$HOME/.local/share/vlc-live-subs/bin"; ext=; fi
+here="$(cd "$(dirname "$0")" && pwd)"
+bash "$here/speech-test.sh" "$bin/vlc-live-subs$ext" "$bin/ffmpeg$ext" "$here/../assets/switch-languages.mp4"
