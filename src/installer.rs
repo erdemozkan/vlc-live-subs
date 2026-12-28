@@ -502,6 +502,28 @@ impl Default for InstallOptions {
     }
 }
 
+/// Copy the new program over the installed one. A helper that was just told to stop can hold its
+/// file for a moment longer, so keep trying for about 5 seconds.
+fn replace_binary(from: &Path, to: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        // Unlinking first lets Unix replace a program that is still running.
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(to);
+        match std::fs::copy(from, to) {
+            Ok(_) => return Ok(()),
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to copy {} -> {}", from.display(), to.display()));
+            }
+        }
+    }
+}
+
 /// Run a download step up to 3 times. Finished files are kept and partial ones resume.
 async fn with_retries<T, F, Fut>(what: &str, mut step: F) -> Result<T>
 where
@@ -651,13 +673,7 @@ pub async fn run_full_install(lua_source: &str, opts: InstallOptions) -> Result<
     let _ = stop_background_service();
 
     if current_exe.canonicalize().ok() != target_exe.canonicalize().ok() {
-        std::fs::copy(&current_exe, &target_exe).with_context(|| {
-            format!(
-                "failed to copy {} -> {}",
-                current_exe.display(),
-                target_exe.display()
-            )
-        })?;
+        replace_binary(&current_exe, &target_exe)?;
     }
     #[cfg(unix)]
     {
@@ -833,6 +849,16 @@ pub fn run_full_uninstall() -> Result<()> {
     Ok(())
 }
 
+/// Windows Script Host reads a script as the PC's old code page unless it is UTF-16 with a byte
+/// order mark, so a user folder such as `C:\Users\Jürgen` would otherwise be misread.
+#[cfg(any(test, target_os = "windows"))]
+fn utf16_with_bom(text: &str) -> Vec<u8> {
+    std::iter::once(0xFEFF_u16)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// The process ids in `pgrep` output, without `own`.
 #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 fn other_pids(pgrep_output: &str, own: u32) -> Vec<u32> {
@@ -1002,7 +1028,7 @@ fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Resul
     let vbs = format!(
         "Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"{cmd_str}\", 0, False\r\n"
     );
-    std::fs::write(&vbs_path, vbs)?;
+    std::fs::write(&vbs_path, utf16_with_bom(&vbs))?;
 
     let run_val = format!("wscript.exe //B //Nologo \"{}\"", vbs_path.display());
     let status = Command::new("reg.exe")
@@ -1134,8 +1160,11 @@ fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Resul
         );
         std::fs::write(desktop_path, desktop)?;
 
+        // Its own process group: closing the terminal that ran setup must not stop the helper.
+        use std::os::unix::process::CommandExt;
         Command::new(exe)
             .args(["--service", "--port", &port.to_string(), "--ffmpeg", ffmpeg_path])
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1191,6 +1220,25 @@ mod tests {
         assert_eq!(other_pids("101\n202\n303\n", 202), vec![101, 303]);
         assert!(other_pids("202\n", 202).is_empty());
         assert!(other_pids("", 202).is_empty());
+    }
+
+    #[test]
+    fn windows_start_script_keeps_non_english_user_names() {
+        let bytes = utf16_with_bom("Jürgen ış");
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), "Jürgen ış");
+    }
+
+    #[test]
+    fn replacing_the_program_overwrites_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("vls-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("new"), "new").unwrap();
+        std::fs::write(dir.join("old"), "older").unwrap();
+        replace_binary(&dir.join("new"), &dir.join("old")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("old")).unwrap(), "new");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -352,6 +352,10 @@ impl LazyLlmTranslator {
         }
 
         let allow_high_mem = self.allow_high_memory;
+        // Before a download of up to 2.5 GB: without a graphics card the caller uses NLLB instead.
+        tokio::task::spawn_blocking(|| crate::wgpu_llm::find_gpu().map(drop))
+            .await
+            .context("graphics card check panicked")??;
         let files = ensure_llm_model_ready(&requested).await?;
         crate::models::set_model_stage("Loading into GPU memory", &files.label);
         let loaded = tokio::task::spawn_blocking(move || {

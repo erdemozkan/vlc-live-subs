@@ -234,6 +234,24 @@ pub struct WgpuLlmEngine {
     pub kv_cache_mb: u64,
 }
 
+/// The graphics card for the LLM. Windows (WARP) and Linux (llvmpipe) also offer a "graphics
+/// card" emulated on the processor; it is far too slow for live subtitles, so it counts as none.
+pub fn find_gpu() -> Result<wgpu::Adapter> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .context("this computer has no graphics card the AI engine can use")?;
+    let info = adapter.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu {
+        bail!("this computer has no graphics card the AI engine can use (only \"{}\")", info.name);
+    }
+    Ok(adapter)
+}
+
 impl WgpuLlmEngine {
     /// Load a quantized GGUF model onto the native `wgpu` GPU (Metal / Vulkan / DX12)
     /// using PWL's exact fit calculation, 16 MiB paced uploads, CPU-side embeddings,
@@ -353,14 +371,7 @@ impl WgpuLlmEngine {
         };
 
         // Initialize native wgpu device (Metal on macOS, Vulkan/DX12 on Linux/Windows).
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .context("failed to acquire wgpu GPU adapter")?;
+        let adapter = find_gpu()?;
 
         let adapter_info = adapter.get_info();
         let adapter_limits = adapter.limits();

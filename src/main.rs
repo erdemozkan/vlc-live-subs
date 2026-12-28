@@ -487,6 +487,29 @@ struct TestQuery {
     duration: Option<u64>,
 }
 
+/// True when Windows opened a console just for this program and it got no arguments.
+#[cfg(windows)]
+fn started_from_explorer() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer holds the two entries its length announces.
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
+    std::env::args_os().len() == 1 && attached == 1
+}
+
+#[cfg(not(windows))]
+fn started_from_explorer() -> bool {
+    false
+}
+
+fn wait_for_enter() {
+    println!("\nPress Enter to close this window.");
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -496,7 +519,14 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    // Double-clicked in Explorer: people expect the downloaded program to set itself up, and the
+    // window would close before they could read anything.
+    let double_clicked = started_from_explorer();
+    if double_clicked {
+        cli.install = true;
+    }
 
     if cli.install {
         let opts = InstallOptions {
@@ -509,7 +539,14 @@ async fn main() -> Result<()> {
         };
         if let Err(err) = run_full_install(LUA_EXTENSION_SOURCE, opts).await {
             installer::write_setup_message(&format!("{err:#}"));
+            if double_clicked {
+                println!("\nSetup did not finish: {err:#}");
+                wait_for_enter();
+            }
             return Err(err);
+        }
+        if double_clicked {
+            wait_for_enter();
         }
         return Ok(());
     }
@@ -1316,6 +1353,10 @@ fn normalize_source_url(raw: &str) -> String {
         // On Windows, VLC produces `file:///C:/path/video.mp4` -> strip leading `/` before drive letter.
         if cfg!(windows) && decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
             return decoded[1..].to_string();
+        }
+        // A shared folder: `file://server/share/video.mp4` is `\\server\share\video.mp4`.
+        if cfg!(windows) && !decoded.starts_with('/') && !decoded.is_empty() {
+            return format!("//{decoded}");
         }
         return decoded;
     }
