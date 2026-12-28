@@ -953,8 +953,15 @@ fn register_and_start_service(exe: &Path, ffmpeg_path: &str, port: u16) -> Resul
 
 #[cfg(target_os = "windows")]
 fn stop_background_service() -> Result<()> {
+    // Skip this process: the installer itself runs as vlc-live-subs.exe.
     let _ = Command::new("taskkill.exe")
-        .args(["/F", "/IM", "vlc-live-subs.exe"])
+        .args([
+            "/F",
+            "/IM",
+            "vlc-live-subs.exe",
+            "/FI",
+            &format!("PID ne {}", std::process::id()),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -1067,12 +1074,28 @@ fn stop_background_service() -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let _ = Command::new("pkill")
+    // `pkill -x vlc-live-subs` also matches this installer when it runs as
+    // `vlc-live-subs --install`/`--uninstall` and SIGTERMs it mid-install, so
+    // signal every leftover instance except ourselves.
+    if let Ok(out) = Command::new("pgrep")
         .args(["-x", "vlc-live-subs"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .output()
+    {
+        let pids = other_service_pids(&String::from_utf8_lossy(&out.stdout), std::process::id());
+        for pid in pids {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
     Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn other_service_pids(pgrep_output: &str, self_pid: u32) -> Vec<u32> {
+    pgrep_output
+        .split_whitespace()
+        .filter_map(|s| s.parse::<u32>().ok())
+        .filter(|pid| *pid != self_pid)
+        .collect()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1127,6 +1150,14 @@ mod tests {
         assert!(!dir.join("escaped.txt").exists() && !dir.parent().unwrap().join("escaped.txt").exists());
         assert!(extract_ffmpeg_from_zip(&archive, "missing", &target).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn service_stop_never_signals_itself() {
+        assert_eq!(other_service_pids("123\n456\n", 456), vec![123]);
+        assert!(other_service_pids("456\n", 456).is_empty());
+        assert!(other_service_pids("", 1).is_empty());
     }
 
     #[test]
