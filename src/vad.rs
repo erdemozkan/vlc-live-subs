@@ -75,7 +75,10 @@ pub struct SileroVadSegmenter {
 impl SileroVadSegmenter {
     pub fn new(vad_model_path: &Path, cfg: VadConfig) -> Result<Self> {
         let mut ctx_params = WhisperVadContextParams::default();
-        ctx_params.set_n_threads(2);
+        // One thread: the model is tiny, and whisper.cpp's threads wait for each other by spinning.
+        // A second one fights Whisper's own threads on a 4-thread PC when a video starts, and the
+        // first sentence then takes many seconds instead of two.
+        ctx_params.set_n_threads(1);
         ctx_params.set_use_gpu(false); // Tiny ~885 KB Silero LSTM is fastest (<0.5 ms) on CPU.
 
         let path_str = vad_model_path
