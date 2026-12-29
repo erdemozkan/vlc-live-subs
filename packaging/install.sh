@@ -35,6 +35,12 @@ case "$OS" in
         ;;
 esac
 
+# A Terminal running in Intel mode (Rosetta) on an Apple silicon Mac reports x86_64.
+if [ "$OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ] &&
+    [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+    ARCH="arm64"
+fi
+
 case "$ARCH" in
     arm64|aarch64) ARCH_TAG="arm64" ;;
     x86_64|amd64)  ARCH_TAG="x86_64" ;;

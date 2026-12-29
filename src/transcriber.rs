@@ -42,10 +42,49 @@ pub fn check_cpu_support() -> Result<()> {
     if missing.is_empty() {
         return Ok(());
     }
+    // An Apple silicon Mac running the Intel download lands here too: Rosetta reports a processor
+    // without these features. That processor is fine; the download is the wrong one.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    if running_under_rosetta() {
+        anyhow::bail!(
+            "this is the Intel version, but your Mac has Apple silicon. Please install the Apple \
+             silicon version instead: \
+             https://github.com/erdemozkan/vlc-live-subs/releases/latest/download/vlc-live-subs-macos-arm64.dmg"
+        );
+    }
     anyhow::bail!(
         "this computer's processor is too old for live subtitles (it lacks {})",
         missing.join(", ")
     )
+}
+
+/// True when macOS is translating this Intel program on an Apple silicon Mac.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn running_under_rosetta() -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+    let mut translated: c_int = 0;
+    let mut size = std::mem::size_of::<c_int>();
+    // SAFETY: the name is NUL-terminated, and `size` is the size of the buffer passed with it.
+    // On Macs without this setting (older macOS on Intel) the call fails: not translated.
+    let status = unsafe {
+        sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&raw mut translated).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status == 0 && translated == 1
 }
 
 /// Result of transcribing one audio segment, including Whisper's detected ISO-639-1 language code.
