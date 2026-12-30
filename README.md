@@ -156,6 +156,10 @@ http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%
 | [`packaging/`](packaging/) | Native macOS `.dmg`, Windows Inno Setup `.iss`, Linux `.deb`, and `install.sh` / `install.ps1` one-liners |
 | [`.github/workflows/release.yml`](.github/workflows/release.yml) | Multi-OS GitHub Actions release pipeline |
 
+## Support
+
+vlc-live-subs is free. If it helps you follow something you couldn't before, you can [support it on Ko-fi](https://ko-fi.com/bristolwrites/goal?g=0).
+
 ## License
 
 The code in this repository is released under the [MIT License](LICENSE): free to use, change and share, for any purpose.
