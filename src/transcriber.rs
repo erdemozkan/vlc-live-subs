@@ -384,10 +384,10 @@ impl Transcriber for WhisperRsTranscriber {
                 params.set_print_timestamps(false);
 
                 guard
-                    .full(params, &pcm)
+                    .full(params.clone(), &pcm)
                     .context("whisper.cpp full() inference failed")?;
 
-                let detected_lang = if let Some(ref pinned) = language {
+                let mut detected_lang = if let Some(ref pinned) = language {
                     pinned.clone()
                 } else {
                     let lang_id = guard.full_lang_id_from_state();
@@ -395,6 +395,15 @@ impl Transcriber for WhisperRsTranscriber {
                         .unwrap_or("en")
                         .to_string()
                 };
+                // Whisper often hears Norwegian as Nynorsk ("nn"), which it barely knows: it then
+                // writes junk that nothing can translate. Listen again as ordinary Norwegian.
+                if language.is_none() && detected_lang == "nn" {
+                    params.set_language(Some("no"));
+                    guard
+                        .full(params, &pcm)
+                        .context("whisper.cpp full() inference failed")?;
+                    detected_lang = "no".to_string();
+                }
 
                 let mut cues: Vec<SubtitleCue> = Vec::new();
                 let mut prev_norm = String::new();

@@ -480,6 +480,8 @@ struct StreamQuery {
     translator: Option<String>,
     /// Optional LLM model override per stream (`translategemma-4b`, `gemma3-1b`, `gemma3-4b`, etc.)
     llm_model: Option<String>,
+    /// Video files: which audio track to play and subtitle, counted from 1 (default: ffmpeg's choice)
+    audio_track: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -658,6 +660,8 @@ async fn main() -> Result<()> {
             src_lang: default_src_lang,
             subtitle_tracks: default_tracks,
             vad_model_path: None,
+            audio_track: None,
+            all_audio_tracks: false,
         },
         ffmpeg_override: Arc::new(AsyncMutex::new(initial_ffmpeg)),
         asr,
@@ -973,7 +977,7 @@ async fn start_url_stream(state: AppState, q: StreamQuery, mkv: bool) -> Respons
         Ok(lease) => lease,
         Err(resp) => return resp,
     };
-    let (cfg, ai_init) = match prepare_stream_config(&state, &q, lease.others()).await {
+    let (mut cfg, ai_init) = match prepare_stream_config(&state, &q, lease.others()).await {
         Ok(pair) => pair,
         Err(err) => {
             tracing::error!("failed to prepare stream pipeline: {err:#}");
@@ -984,6 +988,12 @@ async fn start_url_stream(state: AppState, q: StreamQuery, mkv: bool) -> Respons
                 .into_response();
         }
     };
+
+    // Only for files on this computer: a web stream numbers its tracks in its own way.
+    if !url.contains("://") {
+        cfg.audio_track = q.audio_track;
+        pipeline::resolve_audio_tracks(&mut cfg, &url).await;
+    }
 
     let source = SourceSpec::Url {
         url,

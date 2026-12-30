@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::languages::{LANGUAGES, display_name, find_language};
 use crate::models::{
     check_cached_models, clear_model_progress, configure_installer_progress,
     FilePin, download_file_with_progress, ensure_llm_model_ready, ensure_model_ready,
@@ -53,43 +54,22 @@ pub fn app_home_dir() -> Result<PathBuf> {
 /// translation time on every sentence; above 3 most computers fall behind the speech.
 pub const MAX_SUBTITLE_LANGS: usize = 3;
 
-/// The subtitle languages offered during setup (the same list as the VLC extension).
-pub const SUBTITLE_LANG_CHOICES: &[(&str, &str)] = &[
-    ("en", "English"),
-    ("de", "German"),
-    ("it", "Italian"),
-    ("es", "Spanish"),
-    ("fr", "French"),
-    ("tr", "Turkish"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("zh", "Chinese"),
-    ("ar", "Arabic"),
-    ("ru", "Russian"),
-    ("pt", "Portuguese"),
-];
-
 pub const DEFAULT_PREFERRED_LANGS: &str = "en,tr,es";
 
 /// Turns "EN, tr es" into "en,tr,es": 1 to 3 known languages, no repeats (`orig` is implied).
 pub fn normalize_preferred_langs(spec: &str) -> Result<String> {
     let mut out: Vec<&str> = Vec::new();
     for token in spec.split([',', ' ', ';']).map(str::trim).filter(|t| !t.is_empty()) {
-        let lower = token.to_ascii_lowercase();
-        if lower == "orig" {
+        if token.eq_ignore_ascii_case("orig") {
             continue;
         }
-        let Some((code, _)) = SUBTITLE_LANG_CHOICES
-            .iter()
-            .find(|(c, n)| *c == lower || n.eq_ignore_ascii_case(token))
-        else {
-            bail!(
-                "unknown language `{token}` (choose from: {})",
-                SUBTITLE_LANG_CHOICES.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(", ")
-            );
+        let Some(lang) = find_language(token) else {
+            let mut codes: Vec<&str> = LANGUAGES.iter().map(|l| l.code).collect();
+            codes.sort_unstable();
+            bail!("unknown language `{token}` (choose from: {})", codes.join(", "));
         };
-        if !out.contains(code) {
-            out.push(code);
+        if !out.contains(&lang.code) {
+            out.push(lang.code);
         }
     }
     if out.is_empty() {
@@ -125,14 +105,13 @@ fn ask_preferred_langs(current: &str) -> String {
     use std::io::{BufRead, Write};
     println!("Which languages should subtitles be translated into? Pick up to {MAX_SUBTITLE_LANGS}.");
     println!("  One language keeps things fastest; 3 needs a recent computer (see the user manual).");
-    println!(
-        "  Choices: {}",
-        SUBTITLE_LANG_CHOICES
-            .iter()
-            .map(|(c, n)| format!("{c}={n}"))
-            .collect::<Vec<_>>()
-            .join("  ")
-    );
+    println!("  All {} languages:", LANGUAGES.len());
+    let mut choices: Vec<String> =
+        LANGUAGES.iter().map(|l| format!("{} ({})", display_name(l.code), l.code)).collect();
+    choices.sort_unstable();
+    for row in choices.chunks(4) {
+        println!("  {}", row.iter().map(|c| format!("{c:<18}")).collect::<String>().trim_end());
+    }
     let stdin = std::io::stdin();
     for _ in 0..5 {
         print!("Subtitle languages [{current}]: ");
@@ -1266,8 +1245,30 @@ mod tests {
         assert_eq!(normalize_preferred_langs("EN, tr es").unwrap(), "en,tr,es");
         assert_eq!(normalize_preferred_langs("orig,turkish,tr").unwrap(), "tr");
         assert!(normalize_preferred_langs("en,tr,es,de").is_err(), "more than 3");
+        assert_eq!(normalize_preferred_langs("no, Greek, uk").unwrap(), "no,el,uk");
         assert!(normalize_preferred_langs("en,xx").is_err(), "unknown code");
         assert!(normalize_preferred_langs(" , ").is_err(), "none");
+    }
+
+    /// The Mac and Windows setup windows carry their own copy of the language list.
+    #[test]
+    fn setup_windows_offer_every_language() {
+        let mac = include_str!("../packaging/macos/build-dmg.sh");
+        let windows = include_str!("../packaging/windows/vlc-live-subs.iss");
+        let line = |script: &'static str, start: &str| {
+            script.lines().find(|l| l.trim_start().starts_with(start)).expect("language list")
+        };
+        let mac_codes = line(mac, "set knownLangs to {");
+        let windows_codes = line(windows, "KnownLangs = '");
+        assert_eq!(mac_codes.matches('"').count(), 2 * LANGUAGES.len());
+        assert_eq!(windows_codes.matches(',').count(), LANGUAGES.len() + 1);
+        for lang in LANGUAGES {
+            let shown = format!("{} {}", lang.code, display_name(lang.code));
+            assert!(mac_codes.contains(&format!("\"{}\"", lang.code)), "Mac: {shown}");
+            assert!(windows_codes.contains(&format!(",{},", lang.code)), "Windows: {shown}");
+            assert!(mac.contains(&shown), "Mac text: {shown}");
+            assert!(windows.contains(&shown), "Windows text: {shown}");
+        }
     }
 
     #[test]

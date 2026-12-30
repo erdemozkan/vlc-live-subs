@@ -7,7 +7,7 @@ work="$(mktemp -d)"
 name="$(basename "$1")"
 cp "$1" "$work/$name"
 
-"$work/$name" --install --subtitle-langs en </dev/null | tee "$work/install.log"
+"$work/$name" --install --subtitle-langs en,no </dev/null | tee "$work/install.log"
 grep -q '\[5/5\]' "$work/install.log" || { echo "error: setup stopped before its last step" >&2; exit 1; }
 if grep -q 'WARNING' "$work/install.log"; then echo "error: a setup download failed" >&2; exit 1; fi
 

@@ -102,7 +102,7 @@ Type the language codes separated by commas, for example `en,tr,es`. These codes
 | `fr` | French | `pt` | Portuguese |  |  |
 | `ka` | Georgian | `ro` | Romanian |  |  |
 
-English, Turkish and Spanish are tested the most. The extension's **Spoken Audio Language** list is shorter: if the language of the video isn't there, leave it on **Auto-detect**.
+English, Turkish and Spanish are tested the most. The extension's **Spoken Audio Language** list has the same languages.
 
 The extension starts with these languages. Run setup again at any time to change them, or give them directly: `vlc-live-subs --install --subtitle-langs en,tr`.
 
@@ -137,7 +137,8 @@ If subtitles come late, have gaps, or the fan gets loud: first remove languages,
 | Setting | What it does |
 |---|---|
 | **Media URL** | Filled in from what VLC is playing. You can also paste a stream address. |
-| **Spoken Audio Language** | Leave on **Auto-detect**, or pick the language that is spoken. Picking it avoids wrong guesses on short phrases. |
+| **Spoken Audio Language** | Leave on **Auto-detect**, or pick the language that is spoken. Picking it avoids wrong guesses on short phrases. If the language isn't in the list, use **Auto-detect**. |
+| **Audio Track** | For video files with several audio tracks. **Same as playing in VLC** uses the one you hear, so pick it in VLC (**Audio → Audio Track**) first, or choose a track from this list. Playback starts with the track the subtitles are made from. |
 | **Subtitle Tracks** | `orig` plus up to 3 languages (see section 4). |
 | **AI Translation Engine** | TranslateGemma-4B, NLLB-200 or Gemma-3-1B (see section 2). |
 | **Sync Delay Buffer (ms)** | How far the video is held back so subtitles can be ready on time. 7000 (7 s) is right for most. Use 10000 on a slower computer. |
@@ -161,6 +162,8 @@ All your languages are ready at the same time as separate subtitle tracks. You c
 - **Windows and Linux, quick way:** right-click the video, then **Subtitle → Sub Track**.
 
 The tracks are named after their language, for example **Live AI (English) - [English]**. **Live AI (Original - as spoken)** shows the original words.
+
+**Video files with several audio tracks:** you can switch what you hear at any time in **Audio → Audio Track**. The subtitles keep following the track they were started with. To make them from another one, start them again on the original video.
 
 [![Switching subtitle languages in VLC: Subtitles → Subtitle Track → Live AI (English)](assets/switch-languages.jpg)](https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4)
 
@@ -186,6 +189,8 @@ Live AI Subtitles also works with video files on your computer:
 | No subtitles at first | Normal for the first seconds, or while a model downloads (progress shows on the video). |
 | Subtitles late or with gaps | Use fewer languages (section 5), then try NLLB-200. On live streams, raise the delay to 10000. |
 | Wrong language recognised | Set **Spoken Audio Language** instead of Auto-detect. |
+| Only one audio track is left in VLC's menu during live subtitles | Web streams always carry one. A video file keeps all its tracks, unless one of them starts later than the others or can't be converted. |
+| Subtitles come from the wrong audio track | Open the original video again, open the extension, pick the track under **Audio Track** and click **Start Live Subtitles**. If the list is empty, click **Refresh URL and Progress** while the video plays. |
 | Video stutters | Close other heavy apps, use fewer languages, or switch to NLLB-200. |
 | Remove everything | Mac and Linux: `vlc-live-subs --uninstall`. Windows: Settings → Apps → VLC Live AI Subtitles → Uninstall. |
 

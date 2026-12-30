@@ -1,4 +1,4 @@
--- Live AI Subtitles — VLC Extension (v1.2.2)
+-- Live AI Subtitles — VLC Extension (v1.2.3)
 -- Talks to the local on-demand `vlc-live-subs` background service (Whisper + Silero VAD +
 -- NLLB-200 / TranslateGemma-4B wgpu). Injects multiple synced tx3g subtitle tracks directly
 -- into VLC's native Subtitles -> Sub Track menu with non-blocking model downloads & live % on video.
@@ -8,6 +8,7 @@ local input_url = nil
 local input_proxy = nil
 local input_delay = nil
 local dd_src_lang = nil
+local dd_audio = nil
 local input_langs = nil
 local dd_engine = nil
 local lbl_status = nil
@@ -40,26 +41,59 @@ local ENGINES = {
     },
 }
 
+-- Every language in src/languages.rs, in alphabetical order (a test there compares the two lists).
+-- The saved choice is the id, so never renumber: give a new language the next free id.
 local SRC_LANGS = {
     { id = 1,  code = "auto", label = "Auto-detect" },
+    { id = 11, code = "ar",   label = "Arabic (ar)" },
+    { id = 42, code = "hy",   label = "Armenian (hy)" },
+    { id = 40, code = "az",   label = "Azerbaijani (az)" },
+    { id = 37, code = "bn",   label = "Bengali (bn)" },
+    { id = 31, code = "bg",   label = "Bulgarian (bg)" },
+    { id = 35, code = "ca",   label = "Catalan (ca)" },
+    { id = 10, code = "zh",   label = "Chinese (zh)" },
+    { id = 32, code = "hr",   label = "Croatian (hr)" },
+    { id = 26, code = "cs",   label = "Czech (cs)" },
+    { id = 23, code = "da",   label = "Danish (da)" },
+    { id = 14, code = "nl",   label = "Dutch (nl)" },
     { id = 2,  code = "en",   label = "English (en)" },
-    { id = 3,  code = "de",   label = "German (de)" },
-    { id = 4,  code = "it",   label = "Italian (it)" },
-    { id = 5,  code = "es",   label = "Spanish (es)" },
+    { id = 24, code = "fi",   label = "Finnish (fi)" },
     { id = 6,  code = "fr",   label = "French (fr)" },
-    { id = 7,  code = "tr",   label = "Turkish (tr)" },
+    { id = 41, code = "ka",   label = "Georgian (ka)" },
+    { id = 3,  code = "de",   label = "German (de)" },
+    { id = 25, code = "el",   label = "Greek (el)" },
+    { id = 29, code = "he",   label = "Hebrew (he)" },
+    { id = 17, code = "hi",   label = "Hindi (hi)" },
+    { id = 28, code = "hu",   label = "Hungarian (hu)" },
+    { id = 18, code = "id",   label = "Indonesian (id)" },
+    { id = 4,  code = "it",   label = "Italian (it)" },
     { id = 8,  code = "ja",   label = "Japanese (ja)" },
     { id = 9,  code = "ko",   label = "Korean (ko)" },
-    { id = 10, code = "zh",   label = "Chinese (zh)" },
-    { id = 11, code = "ar",   label = "Arabic (ar)" },
-    { id = 12, code = "ru",   label = "Russian (ru)" },
+    { id = 36, code = "ms",   label = "Malay (ms)" },
+    { id = 22, code = "no",   label = "Norwegian (no)" },
+    { id = 30, code = "fa",   label = "Persian (fa)" },
+    { id = 16, code = "pl",   label = "Polish (pl)" },
     { id = 13, code = "pt",   label = "Portuguese (pt)" },
+    { id = 27, code = "ro",   label = "Romanian (ro)" },
+    { id = 12, code = "ru",   label = "Russian (ru)" },
+    { id = 33, code = "sr",   label = "Serbian (sr)" },
+    { id = 34, code = "sk",   label = "Slovak (sk)" },
+    { id = 5,  code = "es",   label = "Spanish (es)" },
+    { id = 43, code = "sw",   label = "Swahili (sw)" },
+    { id = 21, code = "sv",   label = "Swedish (sv)" },
+    { id = 44, code = "tl",   label = "Tagalog (tl)" },
+    { id = 39, code = "ta",   label = "Tamil (ta)" },
+    { id = 20, code = "th",   label = "Thai (th)" },
+    { id = 7,  code = "tr",   label = "Turkish (tr)" },
+    { id = 15, code = "uk",   label = "Ukrainian (uk)" },
+    { id = 38, code = "ur",   label = "Urdu (ur)" },
+    { id = 19, code = "vi",   label = "Vietnamese (vi)" },
 }
 
 function descriptor()
     return {
         title = "Live AI Subtitles",
-        version = "1.2.2",
+        version = "1.2.3",
         author = "vlc-live-subs",
         shortdesc = "Live multilingual AI subtitles (TranslateGemma-4B or NLLB-200)",
         description = "On-demand live multilingual subtitles injected natively into VLC's Subtitles -> Sub Track menu.",
@@ -82,6 +116,53 @@ local function current_media_uri()
         return item:uri() or ""
     end
     return ""
+end
+
+local function is_local_media(uri)
+    return string.sub(uri, 1, 7) == "file://" or string.sub(uri, 1, 1) == "/" or string.match(uri, "^%a:[/\\]") ~= nil
+end
+
+-- Audio tracks of the video file VLC is playing, in the file's order: their names, and which one
+-- is on. Empty for web streams and when VLC cannot tell.
+local function vlc_audio_tracks()
+    local names, current = {}, nil
+    if not is_local_media(current_media_uri()) then return names, current end
+    pcall(function()
+        local input = vlc.object.input()
+        if not input then return end
+        local ids, labels = vlc.var.get_list(input, "audio-es")
+        local on = vlc.var.get(input, "audio-es")
+        for i, id in ipairs(ids) do
+            if id >= 0 then -- -1 is VLC's own "Disable" entry
+                table.insert(names, tostring(labels[i] or ""))
+                if id == on then current = #names end
+            end
+        end
+    end)
+    return names, current
+end
+
+-- Entry 1 follows VLC; entry n + 1 is audio track n.
+local function fill_audio_dropdown()
+    dd_audio:clear()
+    dd_audio:add_value("Same as playing in VLC", 1)
+    local names = vlc_audio_tracks()
+    if #names > 1 then
+        for i, name in ipairs(names) do
+            dd_audio:add_value(string.format("%d: %s", i, name), i + 1)
+        end
+    end
+end
+
+-- The audio track number to ask the service for, or nil to leave the choice to it.
+local function wanted_audio_track(src)
+    if src ~= current_media_uri() then return nil end
+    local names, current = vlc_audio_tracks()
+    if #names < 2 then return nil end
+    local entry = dd_audio:get_value() -- on its own line: VLC returns the entry's text as well
+    local picked = (tonumber(entry) or 1) - 1
+    if picked >= 1 and picked <= #names then return picked end
+    return current
 end
 
 local function lookup_item(tbl, selected_id)
@@ -228,11 +309,15 @@ function activate()
         end
     end
 
-    dlg:add_label("Subtitle Tracks (up to 3 + orig):", 1, 4, 1, 1)
-    input_langs = dlg:add_text_input(start_langs, 2, 4, 1, 1)
+    dlg:add_label("Audio Track:", 1, 4, 1, 1)
+    dd_audio = dlg:add_dropdown(2, 4, 1, 1)
+    fill_audio_dropdown()
 
-    dlg:add_label("AI Translation Engine:", 1, 5, 1, 1)
-    dd_engine = dlg:add_dropdown(2, 5, 1, 1)
+    dlg:add_label("Subtitle Tracks (up to 3 + orig):", 1, 5, 1, 1)
+    input_langs = dlg:add_text_input(start_langs, 2, 5, 1, 1)
+
+    dlg:add_label("AI Translation Engine:", 1, 6, 1, 1)
+    dd_engine = dlg:add_dropdown(2, 6, 1, 1)
     local saved_eng = tonumber(saved.engine_id)
     local saved_eng_item = saved_eng and lookup_item(ENGINES, saved_eng)
     if saved_eng_item then dd_engine:add_value(engine_dropdown_label(saved_eng_item, last_health), saved_eng_item.id) end
@@ -242,17 +327,17 @@ function activate()
         end
     end
 
-    dlg:add_label("Sync Delay Buffer (ms):", 1, 6, 1, 1)
-    input_delay = dlg:add_text_input(saved.delay_ms or "7000", 2, 6, 1, 1)
+    dlg:add_label("Sync Delay Buffer (ms):", 1, 7, 1, 1)
+    input_delay = dlg:add_text_input(saved.delay_ms or "7000", 2, 7, 1, 1)
 
-    dlg:add_label("Local Service Address:", 1, 7, 1, 1)
-    input_proxy = dlg:add_text_input(saved.proxy or "http://127.0.0.1:8787", 2, 7, 1, 1)
+    dlg:add_label("Local Service Address:", 1, 8, 1, 1)
+    input_proxy = dlg:add_text_input(saved.proxy or "http://127.0.0.1:8787", 2, 8, 1, 1)
 
-    dlg:add_button("Start Live Subtitles", start_proxy, 1, 8, 1, 1)
-    dlg:add_button("Refresh URL and Progress", refresh_url, 2, 8, 1, 1)
+    dlg:add_button("Start Live Subtitles", start_proxy, 1, 9, 1, 1)
+    dlg:add_button("Refresh URL and Progress", refresh_url, 2, 9, 1, 1)
 
-    lbl_status = dlg:add_label(format_health_banner(last_health), 1, 9, 2, 1)
-    dlg:add_label('<a href="' .. MANUAL_URL .. '">User manual: which model to pick, languages, switching subtitles</a>', 1, 10, 2, 1)
+    lbl_status = dlg:add_label(format_health_banner(last_health), 1, 10, 2, 1)
+    dlg:add_label('<a href="' .. MANUAL_URL .. '">User manual: which model to pick, languages, switching subtitles</a>', 1, 11, 2, 1)
 end
 
 function refresh_url()
@@ -262,6 +347,7 @@ function refresh_url()
             input_url:set_text(cur)
         end
     end
+    if dd_audio then fill_audio_dropdown() end
     if lbl_status and input_proxy then
         last_health = fetch_service_health(input_proxy:get_text())
         lbl_status:set_text(format_health_banner(last_health))
@@ -306,7 +392,7 @@ function start_proxy()
     end
 
     local realtime = "false"
-    if string.sub(src, 1, 7) == "file://" or string.sub(src, 1, 1) == "/" or string.match(src, "^%a:[/\\]") then
+    if is_local_media(src) then
         realtime = "true"
     end
 
@@ -322,6 +408,11 @@ function start_proxy()
     )
     if eng_item.llm_model and eng_item.llm_model ~= "" then
         proxied = proxied .. "&llm_model=" .. url_encode(eng_item.llm_model)
+    end
+
+    local audio_track = wanted_audio_track(src)
+    if audio_track then
+        proxied = proxied .. "&audio_track=" .. audio_track
     end
 
     last_health = fetch_service_health(base)
@@ -342,7 +433,9 @@ function start_proxy()
         {
             path = proxied,
             name = string.format("Live AI Subtitles [%s]", langs),
-            options = { "sub-track=0" }
+            -- The stream may carry all of a video's audio tracks. No preferred language here, so
+            -- that VLC starts with the one marked as default: the one the subtitles are made from.
+            options = { "sub-track=0", "audio-language=" }
         }
     })
 end

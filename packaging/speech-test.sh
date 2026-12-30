@@ -45,3 +45,18 @@ for round in 1 2; do
     echo "English subtitle lines shown in 40 s: $(wc -l <"$work/lines" | tr -d ' ')"
 done
 head -6 "$work/lines"
+
+# A video file with two audio tracks: both must reach VLC, the chosen one marked as default, and the
+# subtitles must come from it (the first track is silent here).
+"$ff" -loglevel error -i "$work/clip.mp4" -map 0:v -map 0:a -map 0:a -c:v copy -c:a aac \
+    -filter:a:0 volume=0 -disposition:a:0 default -disposition:a:1 0 "$work/two.mp4"
+clip="${clip%clip.mp4}two.mp4"
+curl -sS -G -m 25 -o "$work/out2.mp4" "http://127.0.0.1:$port/stream.mp4" --data-urlencode "url=$clip" \
+    -d realtime=true -d audio_track=2 -d src_lang=es -d langs=orig,en -d translator=nllb -d delay_ms=7000 2>/dev/null || true
+"$ff" -hide_banner -i "$work/out2.mp4" 2>&1 | grep 'Audio:' >"$work/tracks" || true
+echo "--- two audio tracks, the second one chosen"
+cat "$work/tracks"
+[ "$(wc -l <"$work/tracks")" -eq 2 ] || { echo "error: not every audio track was sent" >&2; tail -20 "$work/log"; exit 1; }
+sed -n 2p "$work/tracks" | grep -q '(default)' || { echo "error: the chosen audio track is not the default" >&2; exit 1; }
+"$ff" -loglevel error -y -i "$work/out2.mp4" -map 0:s:0 "$work/out2.srt" || true
+echo "Spanish subtitle lines from the chosen track: $(sed 's/<[^>]*>//g' "$work/out2.srt" | tr -d '\r' | grep -vE '^[0-9]+$|-->|^$|Live AI|AI Setup' | uniq | wc -l | tr -d ' ')"

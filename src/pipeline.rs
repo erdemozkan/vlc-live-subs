@@ -52,6 +52,101 @@ pub struct PipelineConfig {
     /// Ordered list of subtitle tracks injected into VLC's Subtitles menu.
     pub subtitle_tracks: Vec<SubtitleTrackConfig>,
     pub vad_model_path: Option<PathBuf>,
+    /// Which of a video file's audio tracks to play and subtitle, counted from 1.
+    /// None = let ffmpeg choose (the track marked as default, as a rule).
+    pub audio_track: Option<usize>,
+    /// Video files: send every audio track to VLC, so all of them stay in its Audio menu.
+    /// The subtitles are made from `audio_track`, which is then always set.
+    pub all_audio_tracks: bool,
+}
+
+/// ffmpeg's `-map` value for audio track `track` (counted from 1) of the first input.
+fn audio_map(track: usize) -> String {
+    format!("0:a:{}", track.saturating_sub(1))
+}
+
+/// The audio tracks `ffmpeg -i` lists for its first input: one entry each, true = marked as default.
+fn list_audio_streams(ffmpeg_output: &str) -> Vec<bool> {
+    ffmpeg_output
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Stream #0:") && l.contains(": Audio: "))
+        .map(|l| l.contains("(default)"))
+        .collect()
+}
+
+/// How many streams deliver sound within two seconds of the first one, from ffmpeg's `framecrc`
+/// output at 48 kHz (lines of `stream index, dts, pts, ...` in samples, after `#` headers).
+fn streams_from_the_start(framecrc: &str) -> usize {
+    let mut starts = std::collections::HashMap::<usize, i64>::new();
+    for line in framecrc.lines().filter(|l| !l.starts_with('#')) {
+        let mut fields = line.split(',').map(str::trim);
+        if let (Some(Ok(stream)), Some(Ok(dts))) =
+            (fields.next().map(str::parse), fields.next().map(str::parse))
+        {
+            starts.entry(stream).or_insert(dts);
+        }
+    }
+    let first = starts.values().min().copied().unwrap_or(0);
+    starts.values().filter(|start| **start - first <= 2 * 48_000).count()
+}
+
+/// `ffmpeg <input args> -i <path> <output args>` run to its end: whether it succeeded, its output and
+/// its messages. None when it does not finish within `limit`.
+async fn probe_file(
+    ffmpeg_bin: &str,
+    path: &str,
+    input_args: &[&str],
+    output_args: &[&str],
+    limit: std::time::Duration,
+) -> Option<(bool, String, String)> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-nostdin"])
+        .args(whitelist_args(path))
+        .args(input_args)
+        .arg("-i")
+        .arg(path)
+        .args(output_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(limit, cmd.output()).await {
+        Ok(Ok(out)) => {
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            Some((out.status.success(), text(&out.stdout), text(&out.stderr)))
+        }
+        _ => None,
+    }
+}
+
+/// Settle which audio track of a video file is subtitled and whether VLC gets all of them.
+/// A wrong track number, or a track this ffmpeg cannot decode, must not leave the video without
+/// sound and subtitles.
+pub async fn resolve_audio_tracks(config: &mut PipelineConfig, path: &str) {
+    use std::time::Duration;
+    let wanted = config.audio_track.take();
+    // Without an output file ffmpeg lists the streams and stops with an error, as intended.
+    let listed = probe_file(&config.ffmpeg_bin, path, &[], &[], Duration::from_secs(10)).await;
+    let tracks = listed.map(|(_, _, messages)| list_audio_streams(&messages)).unwrap_or_default();
+    config.audio_track = wanted.filter(|w| (1..=tracks.len()).contains(w));
+    if let (Some(wanted), None) = (wanted, config.audio_track) {
+        tracing::warn!(wanted, available = tracks.len(), "no such audio track in this video; using the default one");
+    }
+    if tracks.len() < 2 {
+        return;
+    }
+    // One track that cannot be converted would stop the whole stream, and one that only starts
+    // later would hold the picture back until then. So convert the first two seconds of all.
+    let trial = ["-map", "0:a", "-c:a", "aac", "-ar", "48000", "-f", "framecrc", "-"];
+    let usable = probe_file(&config.ffmpeg_bin, path, &["-t", "2"], &trial, Duration::from_secs(4)).await;
+    if !matches!(usable, Some((true, out, _)) if streams_from_the_start(&out) == tracks.len()) {
+        tracing::warn!("not every audio track of this video can be sent from the start; sending only one");
+        return;
+    }
+    config.all_audio_tracks = true;
+    if config.audio_track.is_none() {
+        config.audio_track = Some(tracks.iter().position(|default| *default).unwrap_or(0) + 1);
+    }
 }
 
 impl PipelineConfig {
@@ -328,6 +423,7 @@ pub async fn start_mkv_proxy(
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
+    let mkv_audio = config.audio_track.map_or("0:a:0?".to_string(), audio_map);
     match &source {
         SourceSpec::Url { url, realtime } => {
             if *realtime {
@@ -341,7 +437,7 @@ pub async fn start_mkv_proxy(
                     "-map",
                     "0:v:0",
                     "-map",
-                    "0:a:0?",
+                    &mkv_audio,
                     "-c:v",
                     "copy",
                     "-c:a",
@@ -355,7 +451,7 @@ pub async fn start_mkv_proxy(
                     "pipe:1",
                 ])
                 // Output 2: 16 kHz mono f32le PCM audio tee into our Rust transcriber
-                .args(["-map", "0:a:0?", "-ac", "1", "-ar", "16000", "-f", "f32le"])
+                .args(["-map", &mkv_audio, "-ac", "1", "-ar", "16000", "-f", "f32le"])
                 .arg(format!("tcp://{audio_addr}"));
         }
         SourceSpec::TestPattern { duration_secs } => {
@@ -1273,6 +1369,17 @@ pub async fn start_fmp4_proxy(
                 .arg(format!("tcp://{audio_addr}"));
             } else {
                 // Output 1: untouched video copy + universal MP4-safe AAC audio into live fMP4.
+                // `V` leaves out cover pictures, which are video streams too.
+                let audio = config.audio_track.map(audio_map);
+                if let (true, Some(track)) = (config.all_audio_tracks, config.audio_track) {
+                    // All tracks in their own order, the subtitled one marked as default. A track
+                    // that falls silent for a while must not hold the picture back.
+                    cmd.args(["-map", "0:V:0?", "-map", "0:a", "-disposition:a", "0"])
+                        .arg(format!("-disposition:a:{}", track.saturating_sub(1)))
+                        .args(["default", "-max_interleave_delta", "1000000"]);
+                } else if let Some(ref audio) = audio {
+                    cmd.args(["-map", "0:V:0?", "-map", audio]);
+                }
                 cmd.args([
                     "-c:v",
                     "copy",
@@ -1292,6 +1399,9 @@ pub async fn start_fmp4_proxy(
                 // Output 2: 16 kHz mono f32le PCM audio tee into our Rust transcriber (a video
                 // file's audio comes from its own faster-than-real-time ffmpeg instead).
                 if file_audio_source.is_none() {
+                    if let Some(ref audio) = audio {
+                        cmd.args(["-map", audio]);
+                    }
                     cmd.args(["-vn", "-sn", "-ac", "1", "-ar", "16000", "-f", "f32le"])
                         .arg(format!("tcp://{audio_addr}"));
                 }
@@ -1358,7 +1468,11 @@ pub async fn start_fmp4_proxy(
                 .args(["-hide_banner", "-loglevel", "warning", "-nostdin"])
                 .args(whitelist_args(url))
                 .arg("-i")
-                .arg(url)
+                .arg(url);
+            if let Some(track) = config.audio_track {
+                audio_cmd.args(["-map", &audio_map(track)]);
+            }
+            audio_cmd
                 .args(["-vn", "-sn", "-dn", "-ac", "1", "-ar", "16000", "-f", "f32le"])
                 .arg(format!("tcp://{audio_addr}"))
                 .stdout(Stdio::null())
@@ -1996,5 +2110,43 @@ mod hardening_tests {
         assert!(!input_protocol_whitelist("https://x/y.m3u8").unwrap().contains("file"));
         assert!(input_protocol_whitelist("/Users/me/a.m3u8").unwrap().contains("file"));
         assert!(input_protocol_whitelist("rtsp://cam.local/live").is_none());
+    }
+}
+
+#[cfg(test)]
+mod audio_track_tests {
+    use super::*;
+
+    #[test]
+    fn lists_only_the_audio_streams_of_the_file() {
+        let listing = "Input #0, matroska,webm, from 'a.mkv':\n\
+            \x20 Metadata:\n    title           : Stream #0:9: Audio: not a stream\n\
+            \x20 Stream #0:0: Video: h264 (High), yuv420p\n\
+            \x20 Stream #0:1(eng): Audio: aac (LC), 48000 Hz, stereo (default)\n\
+            \x20   Metadata:\n      title           : English\n\
+            \x20 Stream #0:2[0x2](nor): Audio: ac3, 48000 Hz, 5.1(side)\n\
+            \x20 Stream #0:3(eng): Subtitle: subrip\n\
+            At least one output file must be specified\n";
+        assert_eq!(list_audio_streams(listing), [true, false]);
+        assert!(list_audio_streams("").is_empty());
+    }
+
+    #[test]
+    fn counts_the_streams_that_sound_from_the_start() {
+        let out = "#software: Lavf62\n#tb 0: 1/48000\n#tb 1: 1/48000\n#tb 2: 1/48000\n\
+            0,      -1024,      -1024,     1024,      371, 0x1\n\
+            1,      48000,      48000,     1024,      371, 0x2\n\
+            0,          0,          0,     1024,      371, 0x3\n";
+        assert_eq!(streams_from_the_start(out), 2);
+        // The third track only starts 25 seconds in.
+        let late = format!("{out}2,    1198976,    1198976,     1024,      292, 0x4\n");
+        assert_eq!(streams_from_the_start(&late), 2);
+        assert_eq!(streams_from_the_start(""), 0);
+    }
+
+    #[test]
+    fn track_numbers_start_at_one() {
+        assert_eq!(audio_map(1), "0:a:0");
+        assert_eq!(audio_map(5), "0:a:4");
     }
 }

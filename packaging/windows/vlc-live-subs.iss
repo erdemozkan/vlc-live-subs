@@ -2,7 +2,7 @@
 ; Builds a 1-click user-mode `vlc-live-subs-windows-x86_64-setup.exe` (no UAC admin prompt needed)
 ; with live download progress for Core Speech AI (~182 MB) and optional full offline preload.
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.2"
+  #define MyAppVersion "1.2.3"
 #endif
 #ifndef MyBinPath
   #define MyBinPath "..\..\target\release\vlc-live-subs.exe"
@@ -44,7 +44,7 @@ Filename: "{app}\vlc-live-subs.exe"; Parameters: "--uninstall"; Flags: runhidden
 
 [Code]
 const
-  KnownLangs = ',en,de,it,es,fr,tr,ja,ko,zh,ar,ru,pt,';
+  KnownLangs = ',ar,hy,az,bn,bg,ca,zh,hr,cs,da,nl,en,fi,fr,ka,de,el,he,hi,hu,id,it,ja,ko,ms,no,fa,pl,pt,ro,ru,sr,sk,es,sw,sv,tl,ta,th,tr,uk,ur,vi,';
 var
   LangPage: TInputQueryWizardPage;
 
@@ -54,7 +54,10 @@ begin
     'Subtitle languages',
     'Which languages should subtitles be translated into?',
     'Pick up to 3, separated by commas. One language keeps things fastest; you can change this any time in the VLC extension.'#13#10#13#10 +
-    'en English, de German, it Italian, es Spanish, fr French, tr Turkish, ja Japanese, ko Korean, zh Chinese, ar Arabic, ru Russian, pt Portuguese');
+    'All 43 languages: ar Arabic, hy Armenian, az Azerbaijani, bn Bengali, bg Bulgarian, ca Catalan, zh Chinese, hr Croatian, cs Czech, da Danish, nl Dutch, ' +
+    'en English, fi Finnish, fr French, ka Georgian, de German, el Greek, he Hebrew, hi Hindi, hu Hungarian, id Indonesian, it Italian, ' +
+    'ja Japanese, ko Korean, ms Malay, no Norwegian, fa Persian, pl Polish, pt Portuguese, ro Romanian, ru Russian, sr Serbian, sk Slovak, ' +
+    'es Spanish, sw Swahili, sv Swedish, tl Tagalog, ta Tamil, th Thai, tr Turkish, uk Ukrainian, ur Urdu, vi Vietnamese');
   LangPage.Add('Languages:', False);
   LangPage.Values[0] := 'en,tr,es';
 end;

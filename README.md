@@ -10,6 +10,18 @@ Cross-platform, 100% offline **VLC Live AI Subtitles Extension & On-Demand Rust 
 
 ---
 
+> [!IMPORTANT]
+> **The first use needs a big download, and subtitles only appear after it.** The AI models are not in the installer:
+>
+> | When | What downloads | Size |
+> |---|---|---|
+> | During setup | Speech recognition (Whisper) | ~182 MB |
+> | The first time you click **Start Live Subtitles** | The translation engine you picked: **TranslateGemma-4B** (best quality) | ~2.3 GB |
+> | | or **NLLB-200** (smaller and faster) | ~616 MB |
+> | | or **Gemma-3-1B** | ~806 MB |
+>
+> Your video plays straight away and shows the download progress on the picture. On a slow connection this can take a while: 2.3 GB takes about 6 minutes at 50 Mbit/s, or 30 minutes at 10 Mbit/s. It happens **once per engine**; after that everything works offline. To get it over with, choose the full preload during setup on Mac or Windows.
+
 ## 1-Click Install (macOS, Windows & Linux)
 
 Install once, then use **directly inside VLC** forever — no Terminal or background console windows required:
@@ -25,7 +37,7 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
     irm https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.ps1 | iex
     ```
 - **Linux (Ubuntu, Debian, Fedora, Arch, Mint — x86-64 & ARM64 — Native, Snap & Flatpak VLC):**
-  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.2_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
+  - Install the `.deb` package (`sudo dpkg -i vlc-live-subs_1.2.3_amd64.deb`, or `_arm64.deb`), **or** install per-user on any distro:
     ```bash
     curl -fsSL https://raw.githubusercontent.com/erdemozkan/vlc-live-subs/main/packaging/install.sh | sh
     ```
@@ -36,15 +48,14 @@ Install once, then use **directly inside VLC** forever — no Terminal or backgr
 2. Open the extension from VLC's menu bar:
    - **macOS:** `VLC → Extensions → Live AI Subtitles`
    - **Windows & Linux:** `View → Live AI Subtitles`
-3. Pick your subtitle tracks: `orig` plus up to 3 languages, e.g. `orig,en,tr,es` (setup asks for your preferred languages, and the extension remembers your last choice). Then pick a translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
+3. Pick your subtitle tracks: `orig` plus up to 3 languages, e.g. `orig,en,tr,es` (setup asks for your preferred languages, and the extension remembers your last choice). There are [43 languages](MANUAL.md#all-43-languages) to choose from. Then pick a translation engine (**`TranslateGemma-4B` Idiomatic GPU LLM** or **`NLLB-200 INT8` Fast CPU**), then click **Start Live Subtitles!**.
 4. Switch languages anytime from VLC's native **Subtitles → Subtitle Track** menu (macOS; press `S`) or **Subtitle → Sub Track** (Windows & Linux; press `V`).
 
 <p align="center"><a href="https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4"><img src="assets/switch-languages.jpg" alt="VLC Subtitles menu, Subtitle Track: switching live subtitles from the original Spanish to English" width="640" /></a><br><sub>▶ <a href="https://bristolwrites.com/vlclivesubs/img/switch-languages.mp4">Watch the 27-second clip</a>: live subtitles switching from Spanish to English to Turkish</sub></p>
 
-> **Smart 2-Stage AI Model Download & Live Progress:**
-> 1. **During Install (`--install` / `.dmg` / `.exe` / `.deb`):** The installer pre-downloads `ffmpeg` (if missing) and the lightweight **Core Speech AI** (`Silero VAD` + `Whisper small`, `~182 MB`) with a **live `% + MB/s` progress bar** (macOS `.dmg` and Windows Setup `.exe` also offer a 1-click *Full Offline Preload* option).
-> 2. **Inside VLC (Zero Timeout, Live On-Screen `%`):** Larger translation models (**`TranslateGemma-4B` `~2.3 GB`** or **`NLLB-200` `~616 MB`**) show `[Ready - Cached]` vs `[auto-download on 1st use]` badges right inside the VLC Extension dropdown. On first use, **your video starts playing immediately with zero timeout** while a live subtitle on the video screen displays `[AI Setup] Downloading TranslateGemma-4B: 42% (985 / 2350 MB @ 28.4 MB/s)` until live translated subtitles automatically take over.
-> 3. **Zero Idle Footprint (`--service` mode):** Idles at **~11 MB RAM, 0% CPU, and 0 MB GPU**, dynamically switches Whisper between GPU and CPU for Single-GPU-Owner safety, and **unloads all AI models back to ~11 MB RAM** 3 minutes after playback ends.
+The download progress shows on the video itself, for example `[AI Setup] Downloading TranslateGemma-4B: 42% (985 / 2350 MB @ 28.4 MB/s)`, and the engine list marks each engine `[Ready - Cached]` or `[auto-download on 1st use]`.
+
+**When you are not watching:** the helper idles at ~11 MB RAM, 0% CPU and 0 MB GPU, and unloads all AI models 3 minutes after playback ends.
 
 ### Security & Privacy (`v1.2`)
 
@@ -141,7 +152,7 @@ http://127.0.0.1:8787/stream.mp4?url=https%3A%2F%2Fdwamdstream102.akamaized.net%
 | :--- | :--- |
 | [`src/main.rs`](src/main.rs) | CLI, `--service` on-demand lifecycle & 180s idle auto-unloader, dynamic GPU/CPU ASR switching, HTTP routes |
 | [`src/installer.rs`](src/installer.rs) | Cross-platform `--install` / `--uninstall` (macOS LaunchAgent, Windows `HKCU\...\Run` + hidden VBS, Linux `systemd --user` + Flatpak/Snap VLC) & auto-`ffmpeg` downloader |
-| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.2`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
+| [`vlc/live_subs.lua`](vlc/live_subs.lua) | Cross-platform VLC Lua extension (`v1.2.3`) with `/health` check & engine selector (`TranslateGemma-4B` / `NLLB-200` / `Gemma-3-1B`) |
 | [`src/pipeline.rs`](src/pipeline.rs) | Dual-output `ffmpeg` stream-copy + 16 kHz PCM tee, `<= 2.5 Mbps` HLS resolver, 10 s HLS pacer |
 | [`src/fmp4.rs`](src/fmp4.rs) | Pure-Rust fMP4 `moov` rewriter + multi-track `tx3g` subtitle fragment injector |
 | [`src/ebml.rs`](src/ebml.rs) | Pure-Rust Matroska/EBML subtitle injector (`/stream.mkv`, `/test.mkv`) |

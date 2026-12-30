@@ -60,7 +60,11 @@ pub const LANGUAGES: &[LanguageInfo] = &[
 /// Look up a language by ISO-639-1 code ("tr"), ISO-639-2 code ("tur"), name ("turkish"),
 /// or NLLB Flores-200 tag ("tur_Latn").
 pub fn find_language(input: &str) -> Option<&'static LanguageInfo> {
-    let norm = input.trim().to_ascii_lowercase();
+    let mut norm = input.trim().to_ascii_lowercase();
+    // Bokmål and Nynorsk both count as Norwegian.
+    if matches!(norm.as_str(), "nb" | "nn" | "nob" | "nno") {
+        norm = "no".to_string();
+    }
     LANGUAGES.iter().find(|l| {
         l.code == norm
             || l.iso639_2 == norm
@@ -137,5 +141,40 @@ mod tests {
         assert_eq!(to_nllb_code("eus_Latn").as_deref(), Some("eus_Latn"));
         assert_eq!(to_iso639_2("tr"), "tur");
         assert_eq!(to_iso639_2("es"), "spa");
+        assert_eq!(to_whisper_code("nb").as_deref(), Some("no"));
+        assert_eq!(to_nllb_code("nn").as_deref(), Some("nob_Latn"));
+        assert_eq!(to_nllb_code("nno_Latn").as_deref(), Some("nno_Latn"));
+    }
+    /// The extension's "Spoken Audio Language" list must offer exactly the languages above, each with
+    /// its own id and a code Whisper accepts; ids 1 to 13 are fixed because saved choices use them.
+    #[test]
+    fn vlc_spoken_language_list_matches() {
+        let lua = include_str!("../vlc/live_subs.lua");
+        let list = lua.split("local SRC_LANGS = {").nth(1).unwrap().split("\n}").next().unwrap();
+        let field = |row: &str, key: &str| {
+            let rest = row.split(&format!("{key} = ")).nth(1).unwrap();
+            rest.split([',', '}']).next().unwrap().trim().trim_matches('"').to_string()
+        };
+        let rows: Vec<(usize, String, String)> = list
+            .lines()
+            .filter(|l| l.contains("id ="))
+            .map(|l| (field(l, "id").parse().unwrap(), field(l, "code"), field(l, "label")))
+            .collect();
+        assert_eq!(rows[0], (1, "auto".to_string(), "Auto-detect".to_string()));
+
+        let mut ids: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=rows.len()).collect::<Vec<_>>());
+        let released = ["auto", "en", "de", "it", "es", "fr", "tr", "ja", "ko", "zh", "ar", "ru", "pt"];
+        for (i, code) in released.iter().enumerate() {
+            assert!(rows.iter().any(|r| r.0 == i + 1 && r.1 == *code), "id {} must stay {code}", i + 1);
+        }
+
+        assert_eq!(rows.len(), LANGUAGES.len() + 1);
+        for lang in LANGUAGES {
+            let row = rows.iter().find(|r| r.1 == lang.code).expect(lang.code);
+            assert_eq!(row.2, format!("{} ({})", display_name(lang.code), lang.code));
+            assert!(whisper_rs::get_lang_id(lang.code).is_some(), "Whisper has no {}", lang.code);
+        }
     }
 }
