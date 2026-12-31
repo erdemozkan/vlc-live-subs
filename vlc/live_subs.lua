@@ -6,6 +6,7 @@
 local dlg = nil
 local input_url = nil
 local input_proxy = nil
+local initial_proxy = nil
 local input_delay = nil
 local dd_src_lang = nil
 local input_langs = nil
@@ -202,7 +203,8 @@ end
 function activate()
     dlg = vlc.dialog("Live AI Subtitles")
     local saved = load_settings()
-    last_health = fetch_service_health(saved.proxy or "http://127.0.0.1:8787")
+    initial_proxy = saved.proxy or "http://127.0.0.1:8787"
+    last_health = fetch_service_health(initial_proxy)
     -- Languages: last used here, else the ones picked during setup, else en,tr,es.
     local start_langs = saved.langs
     if not start_langs or start_langs == "" then
@@ -246,7 +248,7 @@ function activate()
     input_delay = dlg:add_text_input(saved.delay_ms or "7000", 2, 6, 1, 1)
 
     dlg:add_label("Local Service Address:", 1, 7, 1, 1)
-    input_proxy = dlg:add_text_input(saved.proxy or "http://127.0.0.1:8787", 2, 7, 1, 1)
+    input_proxy = dlg:add_text_input(initial_proxy, 2, 7, 1, 1)
 
     dlg:add_button("Start Live Subtitles", start_proxy, 1, 8, 1, 1)
     dlg:add_button("Refresh URL and Progress", refresh_url, 2, 8, 1, 1)
@@ -265,6 +267,12 @@ function refresh_url()
     if lbl_status and input_proxy then
         last_health = fetch_service_health(input_proxy:get_text())
         lbl_status:set_text(format_health_banner(last_health))
+    end
+end
+
+local function service_path(uri, base)
+    if string.find(uri, base .. "/", 1, true) == 1 then
+        return string.match(string.sub(uri, #base + 1), "^[^?]+")
     end
 end
 
@@ -300,9 +308,19 @@ function start_proxy()
         return
     end
 
-    if string.find(src, base, 1, true) == 1 then
-        lbl_status:set_text("Already playing through Live AI Subtitles!")
-        return
+    -- The auto-filled URL can still point at the service used before editing its address.
+    local endpoint = service_path(src, initial_proxy) or service_path(src, base)
+    if endpoint then
+        if endpoint ~= "/stream.mp4" and endpoint ~= "/stream.mkv" then
+            lbl_status:set_text("Already playing through Live AI Subtitles!")
+            return
+        end
+        local encoded_source = string.match(src, "[?&]url=([^&]+)")
+        src = encoded_source and vlc.strings.decode_uri(encoded_source)
+        if not src or src == "" or service_path(src, initial_proxy) or service_path(src, base) then
+            lbl_status:set_text("No original media URL found. Play a stream/file first or paste a URL above.")
+            return
+        end
     end
 
     local realtime = "false"
@@ -311,8 +329,8 @@ function start_proxy()
     end
 
     local proxied = string.format(
-        "%s/stream.mp4?url=%s&delay_ms=%d&realtime=%s&src_lang=%s&langs=%s&translator=%s",
-        base,
+        "%s?url=%s&delay_ms=%d&realtime=%s&src_lang=%s&langs=%s&translator=%s",
+        base .. (endpoint or "/stream.mp4"),
         url_encode(src),
         delay,
         realtime,
@@ -322,6 +340,11 @@ function start_proxy()
     )
     if eng_item.llm_model and eng_item.llm_model ~= "" then
         proxied = proxied .. "&llm_model=" .. url_encode(eng_item.llm_model)
+    end
+    -- A dialog still showing the original URL can retry a failed model setup.
+    if endpoint and proxied == current_media_uri() then
+        lbl_status:set_text("Already playing through Live AI Subtitles!")
+        return
     end
 
     last_health = fetch_service_health(base)
