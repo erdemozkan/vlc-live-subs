@@ -341,7 +341,8 @@ function start_proxy()
     if eng_item.llm_model and eng_item.llm_model ~= "" then
         proxied = proxied .. "&llm_model=" .. url_encode(eng_item.llm_model)
     end
-    if proxied == current_media_uri() then
+    -- A dialog still showing the original URL can retry a failed model setup.
+    if endpoint and proxied == current_media_uri() then
         lbl_status:set_text("Already playing through Live AI Subtitles!")
         return
     end

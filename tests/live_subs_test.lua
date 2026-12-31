@@ -82,6 +82,18 @@ for _, container in ipairs({ "mp4", "mkv" }) do
     check_settings_change("file:///tmp/%E6%B5%8B%E8%AF%95%20clip.mp4", "true", container)
 end
 
+inputs, buttons, opened = {}, {}, {}
+playing = "file:///tmp/retry-test.mp4"
+activate()
+buttons["Start Live Subtitles"]()
+assert(#opened == 1)
+-- A failed model setup leaves the video playing through the helper.
+playing = opened[1]
+buttons["Start Live Subtitles"]()
+assert(#opened == 2, "Start with the original URL still in the dialog should retry setup")
+assert(opened[2] == opened[1], "retry should request the same source and settings")
+deactivate()
+
 for _, path in ipairs({
     "/stream.mp4?delay_ms=7000", "/stream.mkv?url=", "/test.mp4", "/test.mkv",
     "/stream.mp4?url=http%3A%2F%2F127.0.0.1%3A8787%2Ftest.mkv",
