@@ -270,9 +270,10 @@ function refresh_url()
     end
 end
 
-local function is_proxy_stream(uri, base)
-    local endpoint = base .. "/stream.mp4"
-    return uri == endpoint or string.find(uri, endpoint .. "?", 1, true) == 1
+local function service_path(uri, base)
+    if string.find(uri, base .. "/", 1, true) == 1 then
+        return string.match(string.sub(uri, #base + 1), "^[^?]+")
+    end
 end
 
 function start_proxy()
@@ -308,10 +309,15 @@ function start_proxy()
     end
 
     -- The auto-filled URL can still point at the service used before editing its address.
-    if is_proxy_stream(src, initial_proxy) or is_proxy_stream(src, base) then
+    local endpoint = service_path(src, initial_proxy) or service_path(src, base)
+    if endpoint then
+        if endpoint ~= "/stream.mp4" and endpoint ~= "/stream.mkv" then
+            lbl_status:set_text("Already playing through Live AI Subtitles!")
+            return
+        end
         local encoded_source = string.match(src, "[?&]url=([^&]+)")
         src = encoded_source and vlc.strings.decode_uri(encoded_source)
-        if not src or src == "" then
+        if not src or src == "" or service_path(src, initial_proxy) or service_path(src, base) then
             lbl_status:set_text("No original media URL found. Play a stream/file first or paste a URL above.")
             return
         end
@@ -323,8 +329,8 @@ function start_proxy()
     end
 
     local proxied = string.format(
-        "%s/stream.mp4?url=%s&delay_ms=%d&realtime=%s&src_lang=%s&langs=%s&translator=%s",
-        base,
+        "%s?url=%s&delay_ms=%d&realtime=%s&src_lang=%s&langs=%s&translator=%s",
+        base .. (endpoint or "/stream.mp4"),
         url_encode(src),
         delay,
         realtime,
